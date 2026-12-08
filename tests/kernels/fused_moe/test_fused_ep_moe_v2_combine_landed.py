@@ -154,12 +154,15 @@ def test_landed_fits_olmo35_bf16_prefill_on_v7x(t_local):
     assert need <= int(kernel.host.vmem_limit(info) * kernel.COMBINE_LAND_VMEM_FRACTION)
 
 
-@pytest.mark.skipif(jax.default_backend() != "tpu", reason="compiles for the TPU")
 @pytest.mark.parametrize("t_local", [256, 1024])
 def test_landed_compiles_and_matches_at_olmo35_bf16_shape_on_tpu(t_local):
     """Natively on a TPU: the landed build at OLMo 3.5's bf16 shape compiles
     within VMEM (the estimate above is what admits it) and matches the per-row
     DMA path bit for bit."""
+    # Checked here, not in a skipif: querying the backend at collection
+    # claims the TPU and breaks the engine tests collected alongside.
+    if jax.default_backend() != "tpu":
+        pytest.skip("compiles for the TPU")
     topk, lane_blocks, hidden = 8, 6, 768
     recv_rows = _olmo35_recv_rows(t_local)
     rng = np.random.default_rng(t_local)
