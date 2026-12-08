@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -177,6 +178,16 @@ def _combine_arrivals(
         ]
         coef = row_scales * topk_weights.astype(jnp.float32)
     if combine_uses_kernel(t_local, topk):
+        landed = envs.MOE_FUSED_EP_V2_COMBINE_LANDED
+        logger.info_once(
+            "fused_ep_moe_v2: combine kernel for t_local=%d recv_rows=%d "
+            "hidden=%d wire=%s landed=%s",
+            t_local,
+            recv_rows,
+            hidden,
+            arrivals.dtype,
+            landed,
+        )
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -184,6 +195,7 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            landed=landed,
         )
         return combine(arrivals, coef, rows)
     # TODO(#3893): Stream pos and coef in SMEM windows so large steps stay on
@@ -982,6 +994,7 @@ def fused_ep_moe_v2(
         use_route_kernel
         and stage == "fused"
         and not tables_by_run_copy
+        and t_local <= envs.MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL
         and route_plan_supported(
             ep=ep,
             e_total=e_total,

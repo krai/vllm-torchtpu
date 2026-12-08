@@ -71,6 +71,19 @@ ROUTE_PLAN_COLLECTIVE_ID = 5
 LANES = HIDDEN_LANE_BLOCK
 # bf16 holds every integer in [0, 256] exactly; every MXU operand below is one.
 BF16_EXACT_MAX = 256
+# The widest shard this kernel plans. Above BF16_EXACT_MAX a raw per-expert
+# count can be an odd integer bf16 does not hold, so the one dot that takes raw
+# counts splits them (_exact_dot_counts); every other count operand is
+# ROWBLK-aligned, and even integers to 512 are bf16-exact. The live-pair
+# bitmask (LANES * WORD_BITS pairs) caps t_local * topk at 4096 regardless.
+# Shapes above BF16_EXACT_MAX are opt-in by the layer
+# (MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL).
+ROUTE_PLAN_MAX_T_LOCAL = 512
+# Above this many padded pairs the per-pair rank pass runs in RANK_CHUNK-row
+# chunks on the MXU instead of one [pairs, pairs] element-wise compare, whose
+# temporaries grow as pairs**2 (64 MiB per int32 array at 4096 pairs).
+RANK_QUADRATIC_MAX_PAIRS = 2048
+RANK_CHUNK = 512
 # f32 accumulates integers exactly below 2**24.
 F32_EXACT_MAX = 1 << 24
 WORD_BITS = 32
@@ -142,8 +155,9 @@ def route_plan_supported(
         and e_total % ep == 0
         # A count is the rows one shard sends one expert. A token selects an
         # expert at most once, so that is at most t_local; aligned up to
-        # ROWBLK it is still a bf16-exact MXU operand.
-        and align_up(t_local, ROWBLK) <= BF16_EXACT_MAX
+        # ROWBLK it is a bf16-exact MXU operand up to 512 (even integers),
+        # and the raw counts are split where they pass 256.
+        and align_up(t_local, ROWBLK) <= ROUTE_PLAN_MAX_T_LOCAL
         # The live-pair bitmask is one row of LANES words per source, so it
         # holds at most LANES * WORD_BITS of this shard's pairs.
         and t_local * topk <= LANES * WORD_BITS
@@ -184,6 +198,18 @@ def _exact_dot(lhs, rhs):
     return jnp.dot(
         _as_bf16(lhs), _as_bf16(rhs), preferred_element_type=jnp.float32
     ).astype(jnp.int32)
+
+
+def _exact_dot_counts(lhs, rhs, max_value):
+    """_exact_dot for an rhs of raw counts up to `max_value`.
+
+    bf16 holds every integer to 256 and every even one to 512, so above 256
+    the count is split into its even part and its low bit, each exact, and
+    the two products summed in int32. At or below 256 it is _exact_dot.
+    """
+    if max_value <= BF16_EXACT_MAX:
+        return _exact_dot(lhs, rhs)
+    return _exact_dot(lhs, rhs & jnp.int32(-2)) + _exact_dot(lhs, rhs & 1)
 
 
 def _exact_dot_nt(lhs, rhs):
@@ -242,6 +268,67 @@ def _build_route_plan(
 
     def align_rows(x):
         return (x + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
+
+    def chunked_ranks(e_col, onehot, valid):
+        """rank_all and rank_blk of the quadratic pass, a chunk of pairs at a time.
+
+        A valid pair's rank_all counts the earlier pairs of its expert: a
+        strict-lower-triangular 0/1 matmul against the expert one-hot over its
+        chunk, plus a running per-expert count of every earlier chunk. Only an
+        invalid pair reads rank_blk, and invalid pairs carry the one sentinel
+        e_total, so its rank_blk counts the earlier sentinels of its routing
+        block: the same matmul against a sentinel column, masked to the block.
+        A block is a power of two no wider than MAX_ROUTING_BLOCK and divides
+        RANK_CHUNK, so every chunk starts on a block boundary, no block spans
+        two chunks and that term needs no carry. The last chunk may be short
+        (TKp is a whole number of lane blocks, not of chunks). Every operand
+        is 0/1 and every sum at most TKp, so f32 holds it exactly.
+        """
+        if RANK_CHUNK % block:
+            raise ValueError(
+                f"chunked ranks need the routing block ({block}) to divide "
+                f"RANK_CHUNK ({RANK_CHUNK})"
+            )
+        p_r, j_r = sub((RANK_CHUNK, RANK_CHUNK)), lane((RANK_CHUNK, RANK_CHUNK))
+        lower = j_r < p_r
+        lower_blk = lower & (
+            jnp.right_shift(j_r, block_shift) == jnp.right_shift(p_r, block_shift)
+        )
+        lower = _as_bf16(lower.astype(jnp.int32))
+        lower_blk = _as_bf16(lower_blk.astype(jnp.int32))
+        oh = jnp.where(valid, onehot, 0)  # a sentinel may alias a padding lane
+        sentinel = jnp.where(
+            (e_col == e_total) & (sub((TKp, LANES)) < TK) & (lane((TKp, LANES)) == 0),
+            1,
+            0,
+        )
+        carry = jnp.zeros((1, oh.shape[1]), jnp.float32)
+        all_parts, blk_parts = [], []
+        for start in range(0, TKp, RANK_CHUNK):
+            n = min(RANK_CHUNK, TKp - start)
+            rows = slice(start, start + n)
+            oh_c = oh[rows]
+            before_c = (
+                jnp.dot(
+                    lower[:n, :n], _as_bf16(oh_c), preferred_element_type=jnp.float32
+                )
+                + carry
+            )
+            all_parts.append(
+                jnp.sum(jnp.where(oh_c == 1, before_c, 0.0), axis=1, keepdims=True)
+            )
+            blk_c = jnp.dot(
+                lower_blk[:n, :n],
+                _as_bf16(sentinel[rows]),
+                preferred_element_type=jnp.float32,
+            )
+            blk_parts.append(blk_c[:, 0:1])
+            carry = carry + jnp.sum(
+                oh_c.astype(jnp.float32), axis=0, keepdims=True
+            )
+        rank_all = jnp.concatenate(all_parts, 0).astype(jnp.int32)
+        rank_blk = jnp.concatenate(blk_parts, 0).astype(jnp.int32)
+        return rank_all, rank_blk
 
     def kernel(*refs):
         # Inputs, outputs, scratch; the token rows' input and output only with
@@ -367,7 +454,7 @@ def _build_route_plan(
         # are not (they reach the total row count), but a row of rsa = at @ u is
         # that row of at times u, so the picked counts give them exactly.
         pick = (lane((G, Ep)) == first + sub((G, Ep))).astype(jnp.int32)
-        my_c = _exact_dot(pick, ct)  # [G, 128]
+        my_c = _exact_dot_counts(pick, ct, t_local)  # [G, 128]
         my_a = _exact_dot(pick, at)
         my_rsa = _exact_dot(my_a, u)
         my_tiles = run_tiles(my_a, my_rsa)
@@ -436,13 +523,17 @@ def _build_route_plan(
         rs_low = jnp.sum(
             jnp.where(lane((TKp, LANES)) == me, rs_low_all, 0), axis=1, keepdims=True
         )
-        p_sub, j_lane = sub((TKp, TKp)), lane((TKp, TKp))
-        same = (e_col == e_row) & (j_lane < p_sub) & (j_lane < TK)
-        rank_all = jnp.sum(same.astype(jnp.int32), axis=1, keepdims=True)
-        same_blk = same & (
-            jnp.right_shift(j_lane, block_shift) == jnp.right_shift(p_sub, block_shift)
-        )
-        rank_blk = jnp.sum(same_blk.astype(jnp.int32), axis=1, keepdims=True)
+        if TKp <= RANK_QUADRATIC_MAX_PAIRS:
+            p_sub, j_lane = sub((TKp, TKp)), lane((TKp, TKp))
+            same = (e_col == e_row) & (j_lane < p_sub) & (j_lane < TK)
+            rank_all = jnp.sum(same.astype(jnp.int32), axis=1, keepdims=True)
+            same_blk = same & (
+                jnp.right_shift(j_lane, block_shift)
+                == jnp.right_shift(p_sub, block_shift)
+            )
+            rank_blk = jnp.sum(same_blk.astype(jnp.int32), axis=1, keepdims=True)
+        else:
+            rank_all, rank_blk = chunked_ranks(e_col, onehot, valid)
         pos = jnp.where(valid, pos_base + rank_all, rank_blk)
         mirror = jnp.where(
             valid,

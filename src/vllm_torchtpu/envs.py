@@ -123,6 +123,9 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_BF16: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
+    MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST: str = ""
+    MOE_FUSED_EP_V2_COMBINE_LANDED: bool = False
+    MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL: int = 256
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
@@ -935,6 +938,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/fused_moe/v2/route_plan.py) on decode-size steps, where its
     # shape limits and SMEM budget hold; XLA elsewhere.
     "MOE_FUSED_EP_V2_ROUTE_KERNEL": env_bool("MOE_FUSED_EP_V2_ROUTE_KERNEL"),
+    # The widest shard (local tokens per EP rank) the route-plan kernel takes;
+    # wider ones keep XLA. 256 is the shape range it was validated on; up to
+    # route_plan.ROUTE_PLAN_MAX_T_LOCAL (512) it plans exactly, with a chunked
+    # rank pass above 2048 pairs.
+    "MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL": env_nonnegative_int(
+        "MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL", 256
+    ),
     # With the route-plan kernel, have it also gather the token rows over its
     # own exchange instead of a separate XLA all-gather per MoE layer.
     # Requires MOE_FUSED_EP_V2_ROUTE_KERNEL.
@@ -963,6 +973,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE": lambda: int(
         os.getenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", "0") or 0
     ),
+    # An explicit tile-height ladder for fused EP MoE v2, e.g. "16,32,64,128":
+    # ascending heights, each a whole number of ROWBLK rows and at most tile_m;
+    # tile_m is appended when the list stops short of it. Unlike the override
+    # above it can put a short rung under the evenly spaced ones without adding
+    # FFN bodies. Takes precedence over the override; empty leaves both off.
+    "MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST": env_str(
+        "MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST", ""
+    ),
+    # Build the fused EP MoE v2 combine kernel with landed=True (#3993): the
+    # whole arrival buffer lands in VMEM in a few contiguous DMAs instead of
+    # one DMA per arrival row, where it fits. Only shapes that already take the
+    # combine kernel (t_local >= kernel.COMBINE_MIN_TOKENS) are affected.
+    "MOE_FUSED_EP_V2_COMBINE_LANDED": env_bool("MOE_FUSED_EP_V2_COMBINE_LANDED"),
     # Local tokens per EP rank at or above which fused EP MoE v2 enqueues the
     # activation all-gather ahead of the slab scatters (see the comment where
     # kernels/fused_moe/v2/layer.py reads it).

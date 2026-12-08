@@ -184,6 +184,11 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     LOW_RUNG_ALIGN rows and at least LOW_RUNG_MIN) when that is below the
     half-tile, since at decode almost every expert is a single short tile.
     """
+    listed = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST.strip()
+    if listed:
+        if rows_alloc > ep * g_local * tile_m:
+            return (tile_m,)
+        return _listed_height_rungs(listed, tile_m)
     rungs = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
     step = tile_m // rungs
     if (
@@ -200,6 +205,34 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
         if low < step and low % ROWBLK == 0:
             return (low, tile_m)
     return tuple(range(step, tile_m + 1, step))
+
+
+def _listed_height_rungs(listed, tile_m):
+    """MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST as a ladder ending at tile_m.
+
+    Refuses a malformed list by name rather than building a body nothing
+    checked: every height must be a whole number of ROWBLK rows (the commit
+    unit), strictly ascending, and no taller than tile_m.
+    """
+    try:
+        heights = [int(h) for h in listed.split(",") if h.strip()]
+    except ValueError as e:
+        raise ValueError(
+            f"MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST={listed!r} is not a comma-"
+            "separated list of row counts"
+        ) from e
+    if heights and heights[-1] != tile_m:
+        heights.append(tile_m)
+    if (
+        not heights
+        or any(h <= 0 or h % ROWBLK or h > tile_m for h in heights)
+        or any(a >= b for a, b in zip(heights, heights[1:]))
+    ):
+        raise ValueError(
+            f"MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST={listed!r} must be ascending "
+            f"multiples of ROWBLK={ROWBLK} no taller than tile_m={tile_m}"
+        )
+    return tuple(heights)
 
 
 def _absmax_rows(x):
@@ -2438,6 +2471,22 @@ COMBINE_LAND_CHUNKS = 8
 COMBINE_LAND_VMEM_FRACTION = 0.85
 
 
+def combine_landed_vmem_bytes(*, recv_rows, lane_blocks, wire_dtype, tb, hidden):
+    """VMEM the landed combine's scratch takes, as Mosaic tiles it.
+
+    The landed buffer is [recv_rows, lane_blocks, 128]: its last two dims tile
+    as (sublanes, 128) with sublanes = 32 / itemsize -- 8 for f32, 16 for
+    bf16, 32 for an eight-bit wire -- so lane_blocks pads up to that many rows,
+    not to 32 at every width (which over-counts a bf16 wire 2x and an f32 one
+    4x). The staging tile and the parity-deep output buffers are counted at
+    4 bytes an element, which covers either output dtype.
+    """
+    itemsize = jnp.dtype(wire_dtype).itemsize
+    sublanes = 32 // itemsize
+    row_bytes = host.align_up(lane_blocks, sublanes) * HIDDEN_LANE_BLOCK * itemsize
+    return recv_rows * row_bytes + (COMBINE_PARITIES + 1) * tb * hidden * 4
+
+
 def combine_prefetch_bytes(t_local: int, topk: int) -> int:
     """SMEM bytes the combine kernel's scalar-prefetched tables occupy.
 
@@ -2655,10 +2704,13 @@ def _build_combine_kernel(
         """
         if recv_rows in landed_calls:
             return landed_calls[recv_rows]
-        row_bytes = (
-            host.align_up(lane_blocks, 32) * lanes * jnp.dtype(wire_dtype).itemsize
+        need = combine_landed_vmem_bytes(
+            recv_rows=recv_rows,
+            lane_blocks=lane_blocks,
+            wire_dtype=wire_dtype,
+            tb=tb,
+            hidden=hidden,
         )
-        need = recv_rows * row_bytes + (COMBINE_PARITIES + 1) * tb * hidden * 4
         budget = int(host.vmem_limit(info) * COMBINE_LAND_VMEM_FRACTION)
         if need > budget:
             logger.info_once(

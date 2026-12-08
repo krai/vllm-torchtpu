@@ -1017,3 +1017,30 @@ def test_the_gate_sizes_both_builds_with_their_bias_tables():
     assert not host.taller_tile_applies(*expert, "fp8", **biases, info=info)
     assert host.prefill_tile_rows(*expert, "fp8", info=info) == host.PREFILL_TILE_M
     assert host.prefill_tile_rows(*expert, "fp8", **biases, info=info) == host.TILE_M
+
+
+@pytest.mark.parametrize(
+    "listed,want",
+    [
+        ("16,32,64,128", (16, 32, 64, 128)),
+        ("16", (16, 128)),
+        ("8, 128", (8, 128)),
+    ],
+)
+def test_listed_height_rungs(monkeypatch, listed, want):
+    """MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST sets the ladder, ending at tile_m."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.fused_moe.v2 import kernel
+
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST", listed, raising=False)
+    assert kernel.tile_height_rungs(128, 4096, 16, 16) == want
+
+
+@pytest.mark.parametrize("listed", ["32,16", "15", "0,128", "256", "a,b"])
+def test_listed_height_rungs_refuses_malformed(monkeypatch, listed):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.fused_moe.v2 import kernel
+
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST", listed, raising=False)
+    with pytest.raises(ValueError, match="HEIGHT_RUNGS_LIST"):
+        kernel.tile_height_rungs(128, 4096, 16, 16)

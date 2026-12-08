@@ -74,6 +74,13 @@ GEOMETRIES = [
     pytest.param(8, 24, 1, 10, id="ep8_g24_t1"),
     pytest.param(8, 24, 2, 10, id="ep8_g24_t2"),
     pytest.param(4, 16, 8, 8, id="ep4_g16_t8"),
+    # Past 256 tokens (route_plan.ROUTE_PLAN_MAX_T_LOCAL): raw counts split
+    # for bf16 exactness, and past RANK_QUADRATIC_MAX_PAIRS the chunked rank
+    # pass. OLMo 3.5's 1024-token bucket over TP2 is 512 tokens a shard at
+    # top-8 (4096 pairs, the bitmask's limit); 320 at top-10 is 3200 pairs, a
+    # short last chunk.
+    pytest.param(8, 32, 512, 8, id="ep8_g32_t512_k8"),
+    pytest.param(8, 24, 320, 10, id="ep8_g24_t320"),
 ]
 ROUTINGS = ["skewed", "padded", "all_mine"]
 
@@ -435,6 +442,7 @@ def test_route_plan_matches_the_xla_tables(ep, g_local, t_local, topk, routing):
     [
         # OLMo 3.5 decode at 64 requests over EP16: 4 tokens a shard.
         pytest.param(16, 16, 4, 8, id="ep16_g16_t4"),
+        pytest.param(8, 32, 512, 8, id="ep8_g32_t512_k8"),
         pytest.param(8, 24, 16, 10, id="ep8_g24_t16"),
         pytest.param(8, 24, 1, 10, id="ep8_g24_t1"),
     ],
@@ -457,3 +465,17 @@ if __name__ == "__main__":
         int(seed),
         rows[0] if rows else "",
     )
+
+
+@pytest.mark.parametrize("max_value", [256, 512])
+def test_exact_dot_counts_is_exact_for_odd_counts(max_value):
+    """Odd counts above 256, which bf16 rounds, come through the dot exactly."""
+    rng = np.random.default_rng(0)
+    counts = rng.integers(0, max_value + 1, size=(256, 128)).astype(np.int32)
+    counts[0, :4] = [max_value, max_value - 1, 257 if max_value > 256 else 255, 1]
+    pick = np.zeros((32, 256), np.int32)
+    pick[np.arange(32), rng.permutation(256)[:32]] = 1
+    got = route_plan._exact_dot_counts(
+        jnp.asarray(pick), jnp.asarray(counts), max_value
+    )
+    np.testing.assert_array_equal(np.asarray(got), pick @ counts)

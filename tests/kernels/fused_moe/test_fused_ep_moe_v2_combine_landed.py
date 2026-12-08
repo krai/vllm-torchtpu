@@ -121,3 +121,64 @@ def test_landed_falls_back_to_the_row_dma_path_when_it_does_not_fit(monkeypatch)
     np.testing.assert_array_equal(
         np.asarray(landed, dtype=np.float32), np.asarray(default, dtype=np.float32)
     )
+
+
+@pytest.mark.parametrize(
+    "wire_dtype,row_bytes",
+    [(jnp.float32, 8 * 128 * 4), (jnp.bfloat16, 16 * 128 * 2), (jnp.float8_e4m3fn, 32 * 128)],
+)
+def test_landed_vmem_pads_lane_blocks_to_the_dtype_tile(wire_dtype, row_bytes):
+    """A 6-lane-block row (hidden 768) pads to the wire dtype's sublane tile."""
+    need = kernel.combine_landed_vmem_bytes(
+        recv_rows=1, lane_blocks=6, wire_dtype=wire_dtype, tb=0, hidden=768
+    )
+    assert need == row_bytes
+
+
+def _olmo35_recv_rows(t_local, topk=8, e_total=256):
+    return -(-(t_local * topk + (kernel.ROWBLK - 1) * e_total) // kernel.ROWBLK) * kernel.ROWBLK
+
+
+@pytest.mark.parametrize("t_local", [256, 512, 1024])
+def test_landed_fits_olmo35_bf16_prefill_on_v7x(t_local):
+    """OLMo 3.5 (hidden 768, top-8, 256 experts, bf16 wire) lands at every
+    prefill bucket on v7x, the 2048-token one (1024 a shard over TP2) included."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    need = kernel.combine_landed_vmem_bytes(
+        recv_rows=_olmo35_recv_rows(t_local),
+        lane_blocks=6,
+        wire_dtype=jnp.bfloat16,
+        tb=kernel.combine_step_tokens(t_local),
+        hidden=768,
+    )
+    assert need <= int(kernel.host.vmem_limit(info) * kernel.COMBINE_LAND_VMEM_FRACTION)
+
+
+@pytest.mark.skipif(jax.default_backend() != "tpu", reason="compiles for the TPU")
+@pytest.mark.parametrize("t_local", [256, 1024])
+def test_landed_compiles_and_matches_at_olmo35_bf16_shape_on_tpu(t_local):
+    """Natively on a TPU: the landed build at OLMo 3.5's bf16 shape compiles
+    within VMEM (the estimate above is what admits it) and matches the per-row
+    DMA path bit for bit."""
+    topk, lane_blocks, hidden = 8, 6, 768
+    recv_rows = _olmo35_recv_rows(t_local)
+    rng = np.random.default_rng(t_local)
+    arrivals = jnp.asarray(
+        rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.bfloat16
+    )
+    pos = jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), dtype=jnp.int32)
+    coef = jnp.asarray(rng.random((t_local, topk)), dtype=jnp.float32)
+    args = dict(
+        t_local=t_local,
+        topk=topk,
+        hidden=hidden,
+        lane_blocks=lane_blocks,
+        wire_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+    )
+    default = kernel._build_combine_kernel(**args)(arrivals, coef, pos)
+    landed_fn = kernel._build_combine_kernel(**args, landed=True)
+    landed = landed_fn(arrivals, coef, pos)
+    np.testing.assert_array_equal(
+        np.asarray(landed, dtype=np.float32), np.asarray(default, dtype=np.float32)
+    )
