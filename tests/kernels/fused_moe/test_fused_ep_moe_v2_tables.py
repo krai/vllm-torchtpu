@@ -716,6 +716,38 @@ def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens():
     )
 
 
+def test_combine_arrivals_unquantized_wire_skips_the_scale_mirror():
+    """With no scale mirror (unquantized wire) the combine is bit-identical to
+    the same combine against an all-ones mirror, which is what the kernel
+    commits on a bf16 wire."""
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
+
+    # t_local=4 is the c64 decode shape on EP16 and stays on the XLA epilogue.
+    t_local, topk, lane_blocks, lanes, tile_m = 4, 8, 6, 128, 128
+    recv_rows = 288
+    rng = np.random.default_rng(0)
+    arrivals = jnp.asarray(
+        rng.standard_normal((recv_rows, lane_blocks, lanes)), jnp.bfloat16
+    )
+    pos = jnp.asarray(
+        rng.permutation(recv_rows)[: t_local * topk].reshape(t_local, topk), jnp.int32
+    )
+    mirror_pos = jnp.asarray(
+        rng.integers(0, 4 * tile_m, (t_local, topk)), jnp.int32
+    )
+    topk_weights = jnp.asarray(rng.random((t_local, topk)), jnp.float32)
+    ones = jnp.ones((4, tile_m), jnp.float32)
+
+    want = _combine_arrivals(
+        arrivals, ones, pos, mirror_pos, topk_weights, jnp.bfloat16
+    )
+    got = _combine_arrivals(arrivals, None, pos, mirror_pos, topk_weights, jnp.bfloat16)
+    assert got.shape == (t_local, lane_blocks * lanes)
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+
+
 @pytest.mark.parametrize("scoring_fn", ["softmax", "sigmoid", "sqrtsoftplus"])
 def test_row_routes_rejects_nan_and_neg_inf_across_all_scoring_fns(scoring_fn):
     """Both NaN-masked rows and -inf replica-padded rows must return False."""

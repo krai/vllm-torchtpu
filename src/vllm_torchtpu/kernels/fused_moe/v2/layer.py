@@ -151,19 +151,31 @@ def _combine_arrivals(
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
     elements is multiplied once rather than twice.
+
+    `arrival_scales` is None on an unquantized wire. There every mirror entry
+    the kernel commits is exactly 1.0 (kernel.wire_row_and_scale), so the
+    coefficient is the router weight itself, bit for bit, and the scale gather
+    and its index arithmetic are skipped. At decode sizes that gather is the
+    largest op in the combine: on BF16 at t_local=4 it profiled at ~2.0 us per
+    layer against ~1.8 us for the row gather (job 5432).
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
-    scale_rows, scale_lanes = arrival_scales.shape
     hidden = lane_blocks * lanes
     # A gather clamps an out-of-range index to the last one; a DMA does not,
     # and a sublane index clamped on its own would pair the last sublane with
     # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(scale_lanes, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
-    coef = row_scales * topk_weights.astype(jnp.float32)
+    if arrival_scales is None:
+        coef = topk_weights.astype(jnp.float32)
+    else:
+        scale_rows, scale_lanes = arrival_scales.shape
+        shift = pow2_shift(scale_lanes, "the mirror's lane count")
+        scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
+        row_scales = arrival_scales[
+            jnp.right_shift(scl, shift), scl & (scale_lanes - 1)
+        ]
+        coef = row_scales * topk_weights.astype(jnp.float32)
     if combine_uses_kernel(t_local, topk):
         combine = build_combine_kernel(
             t_local=t_local,
@@ -1181,7 +1193,7 @@ def fused_ep_moe_v2(
         )
         combined = _combine_arrivals(
             arrivals,
-            arrival_scales,
+            arrival_scales if form.quantized_activations else None,
             planned.pos,
             planned.mirror_pos,
             topk_weights,
