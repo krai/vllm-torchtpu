@@ -13,7 +13,6 @@
 # limitations under the License.
 from vllm.model_executor.models.config import (
     DeepseekV4ForCausalLMConfig,
-    Gemma4Config,
     VerifyAndUpdateConfig,
 )
 
@@ -49,33 +48,6 @@ class _TPUQwen2Config(VerifyAndUpdateConfig):
             vllm_config.model_config,
             vllm_config.parallel_config,
         )
-
-
-class _TPUGemma4Config(Gemma4Config):
-    """Run Gemma 4's vision encoder with `--mm-encoder-tp-mode weights`.
-
-    In the data mode, Gemma 4 encodes with vLLM's eager
-    `_dp_execute_and_gather`, whose all-gather fails on TPU. vLLM v0.33.0 ran
-    Gemma 4 with the weights mode, before it supported the data mode.
-    """
-
-    @staticmethod
-    def verify_and_update_config(vllm_config) -> None:
-        Gemma4Config.verify_and_update_config(vllm_config)
-        multimodal_config = vllm_config.model_config.multimodal_config
-        assert multimodal_config is not None
-        if multimodal_config.mm_encoder_tp_mode != "data":
-            return
-        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4004):
-        # Remove once Gemma 4's data-parallel encoding works on TPU, on both
-        # paths: the eager `_dp_execute_and_gather` (with `cudagraph_mm_encoder`
-        # off, vLLM's default) and `MMEncoderManager`, which needs encoder
-        # capture axes support.
-        logger.warning_once(
-            "Gemma 4's data-parallel vision encoder does not run on TPU yet. "
-            "Falling back to `--mm-encoder-tp-mode weights`."
-        )
-        multimodal_config.mm_encoder_tp_mode = "weights"
 
 
 class _TPUDeepseekV4Config(DeepseekV4ForCausalLMConfig):
@@ -150,7 +122,6 @@ def register_models() -> None:
         ModelRegistry.register_model(architecture, _QWEN4_EXP_MODEL)
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
-    MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
