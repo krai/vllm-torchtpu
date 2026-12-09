@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
+    VLLM_TPU_DP_STEP_HOST_REDUCE: str = "gloo"
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
@@ -1391,6 +1392,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decodes, prefill chunks are shrunk to stay under it (0 disables).
     "VLLM_TPU_SRPT_ATTN_WORK_CAP": env_nonnegative_int(
         "VLLM_TPU_SRPT_ATTN_WORK_CAP", 0
+    ),
+    # EP-DP lockstep: how the per-step DP metadata all-reduce
+    # (TPUModelRunner._dp_coordinated_step) runs. "gloo": vLLM's gloo CPU group.
+    # "shm": shared memory between the ranks of each host; with ranks on
+    # several hosts, the first rank of each host all-reduces the host's max
+    # with the other hosts' first ranks over gloo (distributed/host_allreduce).
+    # Falls back to gloo off x86 or with one rank per host.
+    "VLLM_TPU_DP_STEP_HOST_REDUCE": env_with_choices(
+        "VLLM_TPU_DP_STEP_HOST_REDUCE", "gloo", ["gloo", "shm"]
     ),
     # SrptPrefillScheduler: a chunk shrunk by the attention work cap ends on a
     # multiple of this many tokens, rounded down (the attention kernel's query

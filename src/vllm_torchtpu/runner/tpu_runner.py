@@ -787,6 +787,9 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
+    # The DP step reducer, decided on the first step (_dp_step_max): a
+    # shared-memory reducer, or False for the gloo all-reduce.
+    _dp_step_reduce: Any = None
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
@@ -4436,6 +4439,41 @@ class TPUModelRunner(GPUModelRunner):
             start_index += len(counts)
         return rows
 
+    def _dp_step_max(
+        self, t: torch.Tensor, cpu_group: torch.distributed.ProcessGroup
+    ) -> torch.Tensor:
+        """Element-wise max of `t` over the DP group, once per step.
+
+        With VLLM_TPU_DP_STEP_HOST_REDUCE=shm the ranks of a host reduce
+        through shared memory, and only one rank per host exchanges with the
+        other hosts over gloo, instead of a gloo ring over every rank on every
+        rank's serving thread, on the path to the step's first device program.
+        The group is always the DP group's CPU group, so it is chosen once.
+        """
+        if self._dp_step_reduce is None:
+            reducer: Any = False
+            if envs.VLLM_TPU_DP_STEP_HOST_REDUCE == "shm":
+                from torch.distributed.constants import default_pg_timeout
+
+                from vllm_torchtpu.distributed import host_allreduce
+
+                made, how = host_allreduce.make_max_allreduce(
+                    cpu_group, t.numel(), default_pg_timeout.total_seconds()
+                )
+                reducer = made if made is not None else False
+                logger.info_once(
+                    "DP step metadata all-reduce over %d ranks: %s",
+                    torch.distributed.get_world_size(cpu_group),
+                    how,
+                )
+            self._dp_step_reduce = reducer
+        if self._dp_step_reduce is False:
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=cpu_group
+            )
+            return t
+        return self._dp_step_reduce(t)
+
     def _dp_coordinated_step(
         self,
         local_num_tokens: int,
@@ -4473,9 +4511,7 @@ class TPUModelRunner(GPUModelRunner):
             dtype=torch.int64,
             device="cpu",
         )
-        torch.distributed.all_reduce(
-            t, op=torch.distributed.ReduceOp.MAX, group=dp_group.cpu_group
-        )
+        t = self._dp_step_max(t, dp_group.cpu_group)
         bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
         # Spec-decode draft forwards size themselves off the step's DP-wide
         # max per-chunk request count (see DFlashProposer), riding this same
