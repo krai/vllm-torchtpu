@@ -184,6 +184,9 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # Opt-in (VLLM_TPU_DP_SESSION_AFFINITY): API server processes route a chat
+    # conversation to one DP engine, so its prefix cache sees every turn.
+    Patch("vllm_torchtpu.dp_session_affinity:install", ("plugin_load",)),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
