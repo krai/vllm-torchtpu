@@ -171,7 +171,9 @@ def test_patched_chat_serving_routes_by_key_and_the_rank_header_wins(monkeypatch
     assert rank(turn) == rank_for("c1", 4)
     assert rank(child) == rank_for("p1", 4)
     assert rank({}) == rank_for("hi A", 4)
-    assert rank({"X-data-parallel-rank": "3", **turn}) == 3
+    # The header's rank differs from the rank of the session key.
+    header_rank = (rank_for("c1", 4) + 1) % 4
+    assert rank({"X-data-parallel-rank": str(header_rank), **turn}) == header_rank
     assert rank(None) is None
     # A request with no key of the knob stays with vLLM's balancer.
     assert _patched_chat("parent,session")({}) is None
