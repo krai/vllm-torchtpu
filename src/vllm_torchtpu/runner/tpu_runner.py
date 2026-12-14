@@ -4346,7 +4346,10 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-        self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
+        if not model_features.current().seed_copies_late:
+            self._collect_mamba_state_seed_copies(
+                scheduler_output, start_index, num_reqs
+            )
 
         return (
             per_layer_attn_metadata,
@@ -4961,15 +4964,18 @@ class TPUModelRunner(GPUModelRunner):
                 scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
             )
 
-            # Seed newly-advanced mamba state blocks before the forward reads
-            # them (chunk boundaries, decode crossings, prefix-cache resumes).
-            self._flush_mamba_state_seed_copies()
-
-            # A recycled slot/block still carries the previous request's read
-            # offset; clear it before this chunk's forward gathers it.
-            self._reset_read_offsets_for_new_requests(start_index, num_reqs)
-
             features = model_features.current()
+            seed_late = features.seed_copies_late
+            if not seed_late:
+                # Seed newly-advanced mamba state blocks before the forward
+                # reads them (chunk boundaries, decode crossings, prefix-cache
+                # resumes).
+                self._flush_mamba_state_seed_copies()
+
+                # A recycled slot/block still carries the previous request's
+                # read offset; clear it before this chunk's forward gathers it.
+                self._reset_read_offsets_for_new_requests(start_index, num_reqs)
+
             fuse_extract = bool(
                 features.subst_extract_fused
                 and self.scheduler_config.async_scheduling
@@ -5043,7 +5049,8 @@ class TPUModelRunner(GPUModelRunner):
                     chunk_embeds = []
                 chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
 
-            self._record_input_staging_fence()
+            if not seed_late:
+                self._record_input_staging_fence()
             if self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(
                     input_ids, chunk_mm_inputs
@@ -5052,6 +5059,10 @@ class TPUModelRunner(GPUModelRunner):
                 # Later stages start from the previous stage's hidden
                 # states; the token ids only size the forward.
                 inputs_embeds = None
+            if seed_late:
+                spec_step_glue.stage_seed_copies_late(
+                    self, scheduler_output, start_index, num_reqs
+                )
             # Run the decoder
             # set_forward_context: vLLM's native context for attention metadata
             # set_vllm_model_wrapper_context: TPU-specific context for mesh info
