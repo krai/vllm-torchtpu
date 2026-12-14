@@ -2527,8 +2527,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             )
 
         u_op_name = (
-            "pallas::sparse_mla_unified_attention_"
-            f"{layer.layer_name.replace('.', '_')}"
+            f"pallas::sparse_mla_unified_attention_{layer.layer_name.replace('.', '_')}"
         )
         unified_sparse_mla_jax_op = pallas.jax_op(
             u_op_name, sparse_mla_unified_core_tpu, donate_argnums=(0,)
