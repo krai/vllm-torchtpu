@@ -312,7 +312,9 @@ def _build_route_plan(
     t_lp = align_up(t_local, LANES)
     place_c = min(TKp, PLACE_CHUNK)
     qcap = TKp + 2 * LANES
-    blk8 = align_up(tg_rows, 8)
+    # The slab tables are filled 8 blocks (one aligned sublane group) at a
+    # time, so their VMEM copies and the window-start table round up to 8.
+    blk_v = align_up(max(sc_rows, tg_rows), 8)
     st_ns = st_misc + 1  # stage row: live pairs per source, source on lanes
     tile_shift = pow2_shift(tile_m, "tile_m")
     block_shift = pow2_shift(block, "block")
@@ -433,7 +435,7 @@ def _build_route_plan(
         rows_out = refs.pop(0) if rows is not None else None
         if vector_place:
             gbuf, stage, place_v, tg_v, sc_v, qa_v, qa_sm = refs[:7]
-            stage_sm, upper_v, expand_v, sems = refs[7:]
+            stage_sm, tg_sm, sc_sm, upper_v, expand_v, sems = refs[7:]
         else:
             gbuf, stage, zbuf, pairs_sm, stage_sm, tg_sm, sc_sm, cnt_sm, sems = refs
         del tg_zero_hbm, sc_zero_hbm  # aliased by tg_hbm, sc_hbm
@@ -444,6 +446,8 @@ def _build_route_plan(
         if vector_place:
             # -- 0. The data-independent operands, under the exchange. --------
             place_v[...] = jnp.zeros(place_v.shape, jnp.int32)
+            tg_v[...] = jnp.zeros(tg_v.shape, jnp.int32)
+            sc_v[...] = jnp.zeros(sc_v.shape, jnp.int32)
             # Built a lane chunk at a time, to keep each value a few vregs wide.
             for start in range(0, place_c, LANES):
                 upper_v[:, start : start + LANES] = _as_bf16(
@@ -657,8 +661,8 @@ def _build_route_plan(
             # g, i.e. where its expert-g pairs start in its local order.
             lst = _exact_dot_counts(ltg, my_c, t_local)  # [G, 128]
             # qa[b, s]: source s's entries in slab rows below block b's.
-            blk_lo = jnp.left_shift(sub((blk8, LANES)), 7)
-            qa = jnp.zeros((blk8, LANES), jnp.int32)
+            blk_lo = jnp.left_shift(sub((blk_v, LANES)), 7)
+            qa = jnp.zeros((blk_v, LANES), jnp.int32)
             for g in range(G):
                 qa = qa + jnp.clip(blk_lo - t2[g : g + 1, :], 0, my_c[g : g + 1, :])
             qa_v[...] = qa
@@ -676,9 +680,25 @@ def _build_route_plan(
             qa_copy.start()
             tok_row = tok_of(lane((1, TKp)))
 
+            def src_row(s, col, n):
+                """Row s of gbuf's columns col..col + n, as [1, n].
+
+                A dynamic single-sublane load is not lowered, so this loads the
+                aligned group of 8 rows holding it (all ep rows below 8) and
+                selects the row.
+                """
+                if ep % 8 == 0:
+                    g0 = pl.multiple_of(jnp.left_shift(jnp.right_shift(s, 3), 3), 8)
+                    grp, at, nr = gbuf[pl.ds(g0, 8), pl.ds(col, n)], s & 7, 8
+                else:
+                    grp, at, nr = gbuf[:, pl.ds(col, n)], s, ep
+                return jnp.sum(
+                    jnp.where(sub((nr, n)) == at, grp, 0), axis=0, keepdims=True
+                )
+
             # a + b: per source, rank its live pairs, then compact them.
             def per_source_v(s, carry):
-                e_s = gbuf[pl.ds(s, 1), pl.ds(0, TKp)]  # [1, TKp]
+                e_s = src_row(s, 0, TKp)  # [1, TKp]
                 g_s = e_s - first
                 live_s = (g_s >= 0) & (g_s < G) & (lane((1, TKp)) < TK)
                 t2_col = jnp.sum(
@@ -722,7 +742,7 @@ def _build_route_plan(
                     jnp.right_shift(tok, 8),
                 ]
                 if quantized:
-                    bits = gbuf[pl.ds(s, 1), pl.ds(scale_at, t_lp)]  # [1, t_lp]
+                    bits = src_row(s, scale_at, t_lp)  # [1, t_lp]
                     sbytes = jnp.concatenate(
                         [jnp.right_shift(bits, 8 * k) & 255 for k in range(4)]
                         + [jnp.zeros((4, t_lp), jnp.int32)],
@@ -762,14 +782,16 @@ def _build_route_plan(
                 lax.fori_loop(0, jnp.right_shift(n_s + (LANES - 1), 7), compact, carry)
                 return carry
 
+            carry0 = jnp.int32(0)
             stage_copy.wait()
-            lax.fori_loop(0, ep, per_source_v, jnp.int32(0))
+            lax.fori_loop(0, ep, per_source_v, carry0)
             qa_copy.wait()
 
-            # c: fill the slab block by block from every source's window.
+            # c: fill the slab from every source's window, 8 blocks at a time
+            # so each store is one aligned sublane group.
             n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
 
-            def fill(b, carry):
+            def fill_block(b):
                 r1 = jnp.left_shift(b, 7) + 1 + sub((LANES, 2 * LANES))
 
                 def from_source(s, acc):
@@ -780,33 +802,59 @@ def _build_route_plan(
                     hit = (w[0:1] + jnp.left_shift(w[1:2], 8)) == r1
                     return acc + place_dot(w, _as_bf16(hit.astype(jnp.int32)))
 
-                acc = lax.fori_loop(
+                return lax.fori_loop(
                     0, ep, from_source, jnp.zeros((PLACE_PLANES, LANES), jnp.float32)
                 ).astype(jnp.int32)
-                tg_v[pl.ds(b, 1), :] = acc[2:3] | jnp.left_shift(acc[3:4], 8)
+
+            def fill_group(i, carry):
+                accs = [fill_block(i * 8 + k) for k in range(8)]
+                g0 = pl.multiple_of(i * 8, 8)
+                tg_v[pl.ds(g0, 8), :] = jnp.concatenate(
+                    [a[2:3] | jnp.left_shift(a[3:4], 8) for a in accs], 0
+                )
                 if quantized:
-                    sc_v[pl.ds(b, 1), :] = (
-                        acc[4:5]
-                        | jnp.left_shift(acc[5:6], 8)
-                        | jnp.left_shift(acc[6:7], 16)
-                        | jnp.left_shift(acc[7:8], 24)
+                    sc_v[pl.ds(g0, 8), :] = jnp.concatenate(
+                        [
+                            a[4:5]
+                            | jnp.left_shift(a[5:6], 8)
+                            | jnp.left_shift(a[6:7], 16)
+                            | jnp.left_shift(a[7:8], 24)
+                            for a in accs
+                        ],
+                        0,
                     )
                 return carry
 
-            lax.fori_loop(0, n_chunks, fill, jnp.int32(0))
+            lax.fori_loop(0, jnp.right_shift(n_chunks + 7, 3), fill_group, carry0)
 
-            # -- 6v. The live row range out; the rest stays the aliased zero. --
+            # -- 6v. Into the SMEM tables, then out as the scalar walk does. ---
+            to_sm = [
+                pltpu.make_async_copy(
+                    tg_v.at[pl.ds(0, tg_rows)], tg_sm, sems.at[_SEM_ZERO]
+                )
+            ]
+            if quantized:
+                to_sm.append(
+                    pltpu.make_async_copy(
+                        sc_v.at[pl.ds(0, sc_rows)], sc_sm, sems.at[_SEM_ZERO]
+                    )
+                )
+            for c in to_sm:
+                c.start()
+            for c in to_sm:
+                c.wait()
+
             def chunk_copies_v(j):
                 chunk = pl.ds(j, 1)
                 cps = [
                     pltpu.make_async_copy(
-                        tg_v.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
+                        tg_sm.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
                     )
                 ]
                 if quantized:
                     cps.append(
                         pltpu.make_async_copy(
-                            sc_v.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
+                            sc_sm.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
                         )
                     )
                 return cps
@@ -821,8 +869,8 @@ def _build_route_plan(
                     c.wait()
                 return carry
 
-            lax.fori_loop(0, n_chunks, start_v, jnp.int32(0))
-            lax.fori_loop(0, n_chunks, wait_v, jnp.int32(0))
+            lax.fori_loop(0, n_chunks, start_v, carry0)
+            lax.fori_loop(0, n_chunks, wait_v, carry0)
         else:
             # -- 4. Which gathered pairs land here, as a bitmask per source. -----
             pr = gbuf[:, pl.ds(0, TKp)]  # [ep, TKp]
@@ -949,11 +997,13 @@ def _build_route_plan(
             pltpu.VMEM((ep, width_g), i32),
             pltpu.VMEM((st_rows, LANES), i32),
             pltpu.VMEM((ep, PLACE_PLANES, qcap), i32),  # compacted entries
-            pltpu.VMEM((tg_rows, LANES), i32),  # token-gather table
-            pltpu.VMEM((max(sc_rows, tg_rows), LANES), i32),  # scale slab
-            pltpu.VMEM((blk8, LANES), i32),  # window starts
-            pltpu.SMEM((blk8, LANES), i32),
+            pltpu.VMEM((blk_v, LANES), i32),  # token-gather table
+            pltpu.VMEM((blk_v, LANES), i32),  # scale slab
+            pltpu.VMEM((blk_v, LANES), i32),  # window starts
+            pltpu.SMEM((blk_v, LANES), i32),
             pltpu.SMEM((st_rows, LANES), i32),
+            pltpu.SMEM((tg_rows, LANES), i32),
+            pltpu.SMEM((sc_rows, LANES), i32),
             pltpu.VMEM((place_c, place_c), jnp.bfloat16),  # strict upper
             # pair -> token one-hot; a placeholder when there are no scales
             pltpu.VMEM((t_lp, TKp) if quantized else (16, LANES), jnp.bfloat16),
