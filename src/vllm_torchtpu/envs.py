@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
+    TPU_SPARSE_MLA_UNIFIED_CACHE: bool = True
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_P2P_WAIT_PULL_TIMEOUT: int = 120
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
@@ -547,6 +548,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_SPARSE_MLA_ROPE_LAYOUT": env_with_choices(
         "TPU_SPARSE_MLA_ROPE_LAYOUT", "sparsecore", ["sparsecore", "tensorcore"]
+    ),
+    # Pack 512B NoPE + 64B RoPE into a single 576B (144-word) SparseCore KV
+    # cache tensor `uint32[pages, page_size * 9 // 8, 128]` when both NoPE and
+    # RoPE use the SparseCore layout. Keeps 0% HBM overhead while halving KV
+    # scatter latency and enabling single-table indirect gather. Set 0 to keep
+    # the split (nope, rope) caches.
+    "TPU_SPARSE_MLA_UNIFIED_CACHE": env_bool(
+        "TPU_SPARSE_MLA_UNIFIED_CACHE", default=True
     ),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),

@@ -145,6 +145,23 @@ _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS = (
     # Matching log-sum-exps, `-inf` where this rank owns nothing.
     P(DCP_AXIS_NAME),  # partial lse
 )
+_SPARSE_MLA_UNIFIED_DCP_INPUT_PARTITION_SPECS = (
+    P(DCP_AXIS_NAME),  # unified kv_cache, this rank's position shard
+    P(),  # ql_nope
+    P(),  # q_pe
+    P(),  # kv_c_normed
+    P(),  # k_pe
+    P(DCP_AXIS_NAME),  # local_topk_indices
+    P(),  # seq_lens
+    P(),  # block_tables
+    P(),  # query_start_loc
+    P(),  # request_distribution
+)
+_SPARSE_MLA_UNIFIED_DCP_OUTPUT_PARTITION_SPECS = (
+    P(DCP_AXIS_NAME),  # updated unified cache
+    P(DCP_AXIS_NAME),  # partial attention output
+    P(DCP_AXIS_NAME),  # partial lse
+)
 
 
 # `--additional-config` key (bool, default true): serve the sparse MLA
@@ -2022,15 +2039,65 @@ class PallasMLAttentionBackend(AttentionBackend):
         )
 
     @staticmethod
+    def use_unified_sparse_kv_cache(
+        block_size: int,
+        head_size: int,
+        cache_dtype_str: str | torch.dtype = "auto",
+    ) -> bool:
+        """Whether sparse MLA allocates one unified 576B SparseCore cache."""
+        if not envs.TPU_SPARSE_MLA_UNIFIED_CACHE:
+            return False
+        if (
+            KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT)
+            is not KVCacheLayout.SPARSECORE
+            or KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
+            is not KVCacheLayout.SPARSECORE
+        ):
+            return False
+        rope_dim = PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
+        nope_dim = head_size - rope_dim
+        if nope_dim != kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES:
+            return False
+        if rope_dim <= 0 or rope_dim % kv_cache_utils.SC_ROPE_ALIGN_BYTES != 0:
+            return False
+        kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
+        _, packed_page_size, kv_packing, _ = kv_cache_utils.get_kv_cache_shape(
+            1, block_size, head_size, None, kv_packing
+        )
+        page_size = packed_page_size * kv_packing
+        token_words = head_size // kv_cache_utils.WORD_BYTES
+        page_words = page_size * token_words
+        return (
+            page_words % kv_cache_utils.TILE_LANE_BYTES == 0
+            and kv_cache_utils._xla_unpadded_word_rows(
+                page_words // kv_cache_utils.TILE_LANE_BYTES
+            )
+        )
+
+    @staticmethod
     def get_sparse_kv_cache_specs(
         num_blocks: int,
         block_size: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
-    ) -> tuple[SparseMLAKVCacheSpec, SparseMLAKVCacheSpec]:
-        """The (nope, rope) specs for one sparse-MLA layer."""
+    ) -> tuple[SparseMLAKVCacheSpec, ...]:
+        """The cache spec(s) for one sparse-MLA layer: unified 576B or (nope, rope)."""
         rope_dim = PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
         kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
+        if PallasMLAttentionBackend.use_unified_sparse_kv_cache(
+            block_size, head_size, cache_dtype_str
+        ):
+            return (
+                SparseMLAKVCacheSpec.create(
+                    KVCacheType.UNIFIED,
+                    KVCacheLayout.SPARSECORE,
+                    num_blocks,
+                    block_size,
+                    head_size,
+                    kv_packing,
+                    rope_dim=rope_dim,
+                ),
+            )
         return (
             SparseMLAKVCacheSpec.create(
                 KVCacheType.NOPE,
@@ -2484,8 +2551,69 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         sparse_mla_jax_op.register_fake(_fake_sparse_mla)
 
+        unified_jax_op_holder: list[Any] = []
+
+        def _get_unified_sparse_mla_op():
+            if not unified_jax_op_holder:
+                from vllm_torchtpu.layers.core.attention_interface import (
+                    sparse_mla_attention_unified,
+                )
+
+                def sparse_mla_unified_core_tpu(
+                    kv_cache_u: jax.Array,
+                    ql_nope: jax.Array,
+                    q_pe: jax.Array,
+                    kv_c_normed: jax.Array,
+                    k_pe: jax.Array,
+                    topk_indices: jax.Array,
+                    seq_lens: jax.Array,
+                    block_tables: jax.Array,
+                    query_start_loc: jax.Array,
+                    request_distribution: jax.Array,
+                ) -> tuple[jax.Array, jax.Array]:
+                    (unified_spec,) = layer.mla_kv_spec
+                    return sparse_mla_attention_unified(
+                        ql_nope,
+                        q_pe,
+                        kv_c_normed,
+                        k_pe,
+                        kv_cache_u,
+                        topk_indices,
+                        seq_lens,
+                        block_tables,
+                        query_start_loc,
+                        request_distribution,
+                        vllm_context.mesh,
+                        unified_spec,
+                        sm_scale=layer.scale,
+                        k_scale=k_scale,
+                        sparsecore_gather_ring=gather_ring,
+                    )
+
+                u_op_name = (
+                    "pallas::sparse_mla_unified_attention_"
+                    f"{layer.layer_name.replace('.', '_')}"
+                )
+                u_op = pallas.jax_op(
+                    u_op_name, sparse_mla_unified_core_tpu, donate_argnums=(0,)
+                )
+
+                def _fake_sparse_mla_unified(kv_cache_u, ql_nope, *args, **kwargs):
+                    num_tokens = ql_nope.size(0)
+                    out_shape = (num_tokens, layer.num_heads, layer.kv_lora_rank)
+                    return (
+                        torch.empty_like(kv_cache_u),
+                        torch.empty(
+                            out_shape, dtype=ql_nope.dtype, device=ql_nope.device
+                        ),
+                    )
+
+                u_op.register_fake(_fake_sparse_mla_unified)
+                unified_jax_op_holder.append(u_op)
+            return unified_jax_op_holder[0]
+
         def sparse_mla_impl(
-            kv_cache: tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor],
+            kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
             ql_nope: torch.Tensor,
             q_pe: torch.Tensor,
             kv_c_normed: torch.Tensor,
@@ -2496,6 +2624,22 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             query_start_loc: torch.Tensor,
             request_distribution: torch.Tensor,
         ) -> torch.Tensor:
+            if len(kv_cache) == 1:
+                (unified_cache,) = kv_cache
+                new_unified, outputs = _get_unified_sparse_mla_op()(
+                    unified_cache,
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                )
+                unified_cache.copy_(new_unified)
+                return outputs
             nope_cache, rope_cache = kv_cache
             new_nope, new_rope, outputs = sparse_mla_jax_op(
                 nope_cache,
@@ -2608,8 +2752,71 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         sparse_mla_jax_op.register_fake(_fake_sparse_mla_dcp)
 
+        unified_dcp_op_holder: list[Any] = []
+
+        def _get_unified_dcp_op():
+            if not unified_dcp_op_holder:
+                from vllm_torchtpu.layers.core.attention_interface import (
+                    sparse_mla_attention_dcp_unified,
+                )
+
+                def core_u(
+                    kv_cache_u: jax.Array,
+                    ql_nope: jax.Array,
+                    q_pe: jax.Array,
+                    kv_c_normed: jax.Array,
+                    k_pe: jax.Array,
+                    local_topk_indices: jax.Array,
+                    seq_lens: jax.Array,
+                    block_tables: jax.Array,
+                    query_start_loc: jax.Array,
+                    request_distribution: jax.Array,
+                ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                    (unified_spec,) = layer.mla_kv_spec
+                    return sparse_mla_attention_dcp_unified(
+                        ql_nope,
+                        q_pe,
+                        kv_c_normed,
+                        k_pe,
+                        kv_cache_u,
+                        local_topk_indices,
+                        seq_lens,
+                        block_tables,
+                        query_start_loc,
+                        request_distribution,
+                        mesh,
+                        unified_spec,
+                        sm_scale=layer.scale,
+                        k_scale=k_scale,
+                        dcp_size=dcp_size,
+                        interleave_size=interleave_size,
+                        sparsecore_gather_ring=gather_ring,
+                    )
+
+                u_op = pcp_streaming_jax_op(
+                    "pallas::sparse_mla_unified_attention_dcp_"
+                    f"{layer.layer_name.replace('.', '_')}",
+                    core_u,
+                    donate_argnums=(0,),
+                    mesh=mesh,
+                    input_partition_specs=_SPARSE_MLA_UNIFIED_DCP_INPUT_PARTITION_SPECS,
+                    output_partition_specs=_SPARSE_MLA_UNIFIED_DCP_OUTPUT_PARTITION_SPECS,
+                )
+
+                def _fake_u(kv_cache_u, ql_nope, *rest, **kwargs):
+                    del rest, kwargs
+                    return (
+                        torch.empty_like(kv_cache_u),
+                        torch.empty_like(ql_nope),
+                        ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+                    )
+
+                u_op.register_fake(_fake_u)
+                unified_dcp_op_holder.append(u_op)
+            return unified_dcp_op_holder[0]
+
         def sparse_mla_dcp_impl(
-            kv_cache: tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor],
+            kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
             ql_nope: torch.Tensor,
             q_pe: torch.Tensor,
             kv_c_normed: torch.Tensor,
@@ -2620,6 +2827,22 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             query_start_loc: torch.Tensor,
             request_distribution: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
+            if len(kv_cache) == 1:
+                (unified_cache,) = kv_cache
+                new_unified, outputs, lse = _get_unified_dcp_op()(
+                    unified_cache,
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    local_topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                )
+                unified_cache.copy_(new_unified)
+                return outputs, lse
             nope_cache, rope_cache = kv_cache
             new_nope, new_rope, outputs, lse = sparse_mla_jax_op(
                 nope_cache,
@@ -2707,9 +2930,73 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         jax_op.register_fake(_fake)
 
+        unified_pcp_write_holder: list[Any] = []
+
+        def _get_unified_pcp_write_op():
+            if not unified_pcp_write_holder:
+                from vllm_torchtpu.layers.core.attention_interface import (
+                    sparse_mla_pcp_write_split_unified,
+                )
+
+                def core_u(
+                    kv_cache_u: jax.Array,
+                    kv_c_normed: jax.Array,
+                    k_pe: jax.Array,
+                    restore_idx: jax.Array,
+                    split_seq_lens: jax.Array,
+                    split_block_tables: jax.Array,
+                    split_query_start_loc: jax.Array,
+                ) -> jax.Array:
+                    (unified_spec,) = layer.mla_kv_spec
+                    return sparse_mla_pcp_write_split_unified(
+                        kv_cache_u,
+                        kv_c_normed,
+                        k_pe,
+                        restore_idx,
+                        split_seq_lens,
+                        split_block_tables,
+                        split_query_start_loc,
+                        mesh,
+                        unified_spec,
+                        dcp_size=dcp_size,
+                        pcp_size=pcp_size,
+                        interleave_size=interleave_size,
+                    )
+
+                u_op = pcp_streaming_jax_op(
+                    "pallas::pcp_write_split_unified_"
+                    f"{layer.layer_name.replace('.', '_')}",
+                    core_u,
+                    donate_argnums=(0,),
+                    mesh=mesh,
+                    input_partition_specs=(
+                        sharded,
+                        sharded,
+                        sharded,
+                        replicated,
+                        replicated,
+                        replicated,
+                        replicated,
+                    ),
+                    output_partition_specs=(sharded,),
+                )
+
+                def _fake_u(kv_cache_u, *rest, **kwargs):
+                    del rest, kwargs
+                    return torch.empty_like(kv_cache_u)
+
+                u_op.register_fake(_fake_u)
+                unified_pcp_write_holder.append(u_op)
+            return unified_pcp_write_holder[0]
+
         def pcp_write_split_impl(
-            kv_cache: tuple[torch.Tensor, torch.Tensor], *args: torch.Tensor
+            kv_cache: tuple[torch.Tensor, ...], *args: torch.Tensor
         ) -> None:
+            if len(kv_cache) == 1:
+                (unified_cache,) = kv_cache
+                new_unified = _get_unified_pcp_write_op()(unified_cache, *args)
+                unified_cache.copy_(new_unified)
+                return
             nope_cache, rope_cache = kv_cache
             new_nope, new_rope = jax_op(nope_cache, rope_cache, *args)
             nope_cache.copy_(new_nope)
@@ -2810,9 +3097,91 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         jax_op.register_fake(_fake)
 
+        unified_pcp_prefill_holder: list[Any] = []
+
+        def _get_unified_pcp_prefill_op():
+            if not unified_pcp_prefill_holder:
+                from vllm_torchtpu.layers.core.attention_interface import (
+                    sparse_mla_attention_pcp_prefill_unified,
+                )
+
+                def core_u(
+                    kv_cache_u: jax.Array,
+                    ql_nope: jax.Array,
+                    q_pe: jax.Array,
+                    topk_indices: jax.Array,
+                    split_block_tables: jax.Array,
+                    ws_req: jax.Array,
+                    ws_vpage: jax.Array,
+                    ws_page_offset: jax.Array,
+                    query_start_loc: jax.Array,
+                    request_distribution: jax.Array,
+                    num_split_reqs: jax.Array,
+                    ws_used_pages: jax.Array,
+                ) -> jax.Array:
+                    (unified_spec,) = layer.mla_kv_spec
+                    return sparse_mla_attention_pcp_prefill_unified(
+                        kv_cache_u,
+                        ql_nope,
+                        q_pe,
+                        topk_indices,
+                        split_block_tables,
+                        ws_req,
+                        ws_vpage,
+                        ws_page_offset,
+                        query_start_loc,
+                        request_distribution,
+                        num_split_reqs,
+                        ws_used_pages,
+                        mesh,
+                        unified_spec,
+                        sm_scale=layer.scale,
+                        k_scale=k_scale,
+                        dcp_size=dcp_size,
+                        interleave_size=interleave_size,
+                        chunk_pages=pcp_chunk_pages(
+                            chunk_tokens, unified_spec.page_size, dcp_size
+                        ),
+                        sparsecore_gather_ring=gather_ring,
+                    )
+
+                u_op = pcp_streaming_jax_op(
+                    "pallas::pcp_prefill_mla_unified_"
+                    f"{layer.layer_name.replace('.', '_')}",
+                    core_u,
+                    donate_argnums=None,
+                    mesh=mesh,
+                    input_partition_specs=(
+                        sharded,
+                        sharded,
+                        sharded,
+                        sharded,
+                        replicated,
+                        replicated,
+                        replicated,
+                        sharded,
+                        sharded,
+                        sharded,
+                        replicated,
+                        replicated,
+                    ),
+                    output_partition_specs=(sharded,),
+                )
+
+                def _fake_u(kv_cache_u, ql_nope, *rest, **kwargs):
+                    del kv_cache_u, rest, kwargs
+                    return torch.empty_like(ql_nope)
+
+                u_op.register_fake(_fake_u)
+                unified_pcp_prefill_holder.append(u_op)
+            return unified_pcp_prefill_holder[0]
+
         def pcp_prefill_impl(
-            kv_cache: tuple[torch.Tensor, torch.Tensor], *args: torch.Tensor
+            kv_cache: tuple[torch.Tensor, ...], *args: torch.Tensor
         ) -> torch.Tensor:
+            if len(kv_cache) == 1:
+                (unified_cache,) = kv_cache
+                return _get_unified_pcp_prefill_op()(unified_cache, *args)
             nope_cache, rope_cache = kv_cache
             return jax_op(nope_cache, rope_cache, *args)
 

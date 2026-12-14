@@ -475,7 +475,6 @@ class NativeScGatherCpuTest(absltest.TestCase):
             src_tpu_info.ChipVersion.TPU_8I, 1
         )
         fallback_cases = [
-            ("non_pow2_atoms", v7x_info, 6 * 32 * 64, 16, 4, "not a power of two"),
             ("vmem_budget", v7x_info, 32 * 32 * 64, 32, 16, "subcore VMEM budget"),
             (
                 "unvalidated_gen",

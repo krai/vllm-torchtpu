@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
 SPARSECORE_CACHE_LAYOUT = "sparsecore"
+SPARSECORE_UNIFIED_CACHE_LAYOUT = "sparsecore_unified"
 DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE = 64
 DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
 # Atoms the native SparseCore gather keeps in flight in its DMA ring; 0 serves
@@ -750,6 +751,15 @@ def _attention_kernel(
 
         bkv_rope = bkv_rope_ref[...]
         if sparsecore_layout:
+            if bkv_rope.shape[0] == bkv_sz // native_sc_gather.ROPE_PACKING_P64:
+                # p64_128w: each uint32[128] row packs two 4-token quads in
+                # lanes [0:64] and [64:128]. Expand to (bkv_sz // 4, 128) with
+                # zeroed lanes [64:128] before bitcasting 4 bytes/word to uint8.
+                q0 = jnp.pad(bkv_rope[:, :64], ((0, 0), (0, 64)))
+                q1 = jnp.pad(bkv_rope[:, 64:], ((0, 0), (0, 64)))
+                bkv_rope = jnp.stack([q0, q1], axis=1).reshape(
+                    bkv_sz // native_sc_gather.ROPE_PACKING, 128
+                )
             # The native gather's delta-swap produces four-token grouped
             # uint32[128] rows. Expanding their byte lanes recovers one
             # contiguous 128-byte row per selected token.
@@ -1070,6 +1080,7 @@ def prepare_outputs(
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
         "sparsecore_gather_ring_slots",
+        "sparsecore_pack_rope_p64",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -1085,8 +1096,9 @@ def sparse_ragged_paged_attention(
     # SparseCore: u32[pages, page_size, 128].
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
-    # SparseCore: u32[pages, page_size/tokens_per_row, 128].
-    cache_kv_rope: jax.Array,
+    # SparseCore: u32[pages, page_size/tokens_per_row, 128], or None when
+    # `cache_layout == SPARSECORE_UNIFIED_CACHE_LAYOUT`.
+    cache_kv_rope: jax.Array | None,
     topk_indices: jax.Array,  # i32[max_num_tokens, csa_topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -1104,6 +1116,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
+    sparsecore_pack_rope_p64: bool = False,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -1187,13 +1200,36 @@ def sparse_ragged_paged_attention(
       The output of attention, or `(output, lse)` when `return_lse` is set.
       `lse` is f32[max_num_tokens, actual_num_q_heads].
     """
-    if cache_layout not in (TENSORCORE_CACHE_LAYOUT, SPARSECORE_CACHE_LAYOUT):
+    if cache_layout not in (
+        TENSORCORE_CACHE_LAYOUT,
+        SPARSECORE_CACHE_LAYOUT,
+        SPARSECORE_UNIFIED_CACHE_LAYOUT,
+    ):
         raise ValueError(
-            f"cache_layout must be {TENSORCORE_CACHE_LAYOUT!r} or "
-            f"{SPARSECORE_CACHE_LAYOUT!r}, got {cache_layout!r}"
+            f"cache_layout must be {TENSORCORE_CACHE_LAYOUT!r}, "
+            f"{SPARSECORE_CACHE_LAYOUT!r}, or {SPARSECORE_UNIFIED_CACHE_LAYOUT!r}, "
+            f"got {cache_layout!r}"
         )
-    sparsecore_layout = cache_layout == SPARSECORE_CACHE_LAYOUT
-    if sparsecore_layout:
+    unified_sparsecore_layout = cache_layout == SPARSECORE_UNIFIED_CACHE_LAYOUT
+    sparsecore_layout = (
+        cache_layout == SPARSECORE_CACHE_LAYOUT or unified_sparsecore_layout
+    )
+    if unified_sparsecore_layout:
+        if (
+            cache_kv_nope.dtype != jnp.uint32
+            or cache_kv_nope.ndim != 3
+            or cache_kv_nope.shape[-1] != 128
+            or cache_kv_nope.shape[1] <= 0
+            or cache_kv_nope.shape[1] % 9 != 0
+        ):
+            raise ValueError(
+                "unified sparsecore cache must be uint32[pages, page_size*9//8, 128]"
+            )
+        if cache_kv_rope is not None:
+            raise ValueError("unified sparsecore layout expects cache_kv_rope=None")
+        page_size = cache_kv_nope.shape[1] * 8 // 9
+        rope_words = native_sc_gather.UNIFIED_ROPE_WORDS
+    elif sparsecore_layout:
         if (
             cache_kv_nope.dtype != jnp.uint32
             or cache_kv_nope.ndim != 3
@@ -1203,7 +1239,8 @@ def sparse_ragged_paged_attention(
                 "sparsecore NOPE cache must be uint32[pages,page_size,128]"
             )
         if (
-            cache_kv_rope.dtype != jnp.uint32
+            cache_kv_rope is None
+            or cache_kv_rope.dtype != jnp.uint32
             or cache_kv_rope.ndim != 3
             or cache_kv_rope.shape[-1] != 128
         ):
@@ -1228,8 +1265,22 @@ def sparse_ragged_paged_attention(
                 f"sparsecore ROPE cache packs {rope_tokens_per_row} tokens per "
                 "128-word row, which is incompatible with SparseCore gather"
             )
+        if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
+            raise ValueError(
+                f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
+                f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
+            )
+        if (
+            cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
+            or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
+        ):
+            raise ValueError(
+                "NOPE and ROPE caches must have matching page counts and page geometry"
+            )
+        page_size = cache_kv_nope.shape[1]
     else:
         rope_tokens_per_row = 4
+        rope_words = native_sc_gather.ROPE_WORDS
         if (
             cache_kv_nope.dtype != jnp.uint8
             or cache_kv_nope.ndim != 4
@@ -1239,25 +1290,27 @@ def sparse_ragged_paged_attention(
                 "tensorcore NOPE cache must be uint8[pages,page_size,4,128]"
             )
         if (
-            cache_kv_rope.dtype != jnp.uint8
+            cache_kv_rope is None
+            or cache_kv_rope.dtype != jnp.uint8
             or cache_kv_rope.ndim != 4
             or cache_kv_rope.shape[-2:] != (4, 128)
         ):
             raise ValueError(
                 "tensorcore ROPE cache must be uint8[pages,page_size/4,4,128]"
             )
-    if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
-        raise ValueError(
-            f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
-            f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
-        )
-    if (
-        cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
-        or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
-    ):
-        raise ValueError(
-            "NOPE and ROPE caches must have matching page counts and page geometry"
-        )
+        if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
+            raise ValueError(
+                f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
+                f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
+            )
+        if (
+            cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
+            or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
+        ):
+            raise ValueError(
+                "NOPE and ROPE caches must have matching page counts and page geometry"
+            )
+        page_size = cache_kv_nope.shape[1]
 
     _, actual_num_q_heads, actual_head_dim = q.shape
 
@@ -1273,8 +1326,6 @@ def sparse_ragged_paged_attention(
             )
     else:
         q = prepare_q_inputs(q)  # [max_num_tokens, num_q_heads, head_dim]
-
-    page_size = cache_kv_nope.shape[1]
 
     _, num_q_heads, _ = q.shape
 
@@ -1387,6 +1438,8 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
+            sparsecore_pack_rope_p64=sparsecore_pack_rope_p64
+            and rope_words == native_sc_gather.UNIFIED_ROPE_WORDS,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
             small_chunk_live_gather=small_chunk_live_gather,
@@ -1476,8 +1529,8 @@ def sparse_attention_chunk(
     # SparseCore: u32[pages, page_size, 128].
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
-    # SparseCore: u32[pages, page_size / tokens_per_row, 128].
-    cache_kv_rope: jax.Array,
+    # SparseCore: u32[pages, page_size / tokens_per_row, 128], or None for unified.
+    cache_kv_rope: jax.Array | None,
     kv_lens: jax.Array,  # i32[max_num_tokens]
     physical_indices: jax.Array | None,  # i32[max_num_tokens, csa_topk]
     lse: jax.Array | None,  # f32[max_num_tokens, num_q_heads, 1]
@@ -1495,6 +1548,7 @@ def sparse_attention_chunk(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
+    sparsecore_pack_rope_p64: bool = False,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -1534,7 +1588,10 @@ def sparse_attention_chunk(
         topk = physical_indices.shape[-1]
     if window_indices is not None and topk_cap is None:
         raise ValueError("window_indices requires topk_cap")
-    sparsecore_layout = cache_layout == SPARSECORE_CACHE_LAYOUT
+    sparsecore_layout = cache_layout in (
+        SPARSECORE_CACHE_LAYOUT,
+        SPARSECORE_UNIFIED_CACHE_LAYOUT,
+    )
     if topk_cap is not None and not sparsecore_layout:
         raise ValueError("topk_cap requires the sparsecore cache layout")
     if topk_cap is not None and (topk_cap % GATHER_ATOM_ROWS or topk % topk_cap):
@@ -1765,6 +1822,15 @@ def sparse_attention_chunk(
                 .transpose(1, 0, 2)
                 .reshape(capped_windows * chunk_size, topk_cap)
             )
+        use_p64 = (
+            sparsecore_pack_rope_p64
+            and topk_cap % native_sc_gather.ROPE_PACKING_P64 == 0
+        )
+        rope_pack = (
+            native_sc_gather.ROPE_PACKING_P64
+            if use_p64
+            else native_sc_gather.ROPE_PACKING
+        )
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -1777,13 +1843,14 @@ def sparse_attention_chunk(
                 ring_slots=sparsecore_gather_ring_slots,
                 num_live_indices=num_live_capped,
                 live_multiple=kernel_batch_size * topk_cap,
+                pack_rope_p64=use_p64,
             )
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(
             capped_windows * chunk_size, topk_cap, 128
         )
         gathered_rope_buffer = gathered_rope_buffer.reshape(
-            capped_windows * chunk_size, topk_cap // native_sc_gather.ROPE_PACKING, 128
+            capped_windows * chunk_size, topk_cap // rope_pack, 128
         )
     elif sparsecore_layout:
         live_kwargs = {}
@@ -1799,6 +1866,14 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
+        use_p64 = (
+            sparsecore_pack_rope_p64 and topk % native_sc_gather.ROPE_PACKING_P64 == 0
+        )
+        rope_pack = (
+            native_sc_gather.ROPE_PACKING_P64
+            if use_p64
+            else native_sc_gather.ROPE_PACKING
+        )
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -1809,12 +1884,13 @@ def sparse_attention_chunk(
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
                 ring_slots=sparsecore_gather_ring_slots,
+                pack_rope_p64=use_p64,
                 **live_kwargs,
             )
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
         gathered_rope_buffer = gathered_rope_buffer.reshape(
-            chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
+            chunk_size, topk // rope_pack, 128
         )
     else:
         assert indices is not None
