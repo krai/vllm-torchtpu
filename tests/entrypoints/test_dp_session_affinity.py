@@ -17,16 +17,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu import dp_session_affinity
+from vllm_torchtpu import dp_session_affinity, envs
 from vllm_torchtpu.dp_session_affinity import (
+    _KNOB,
     _Decisions,
     _dp_size,
     _patch_chat_serving,
     affinity_key,
+    enabled,
     key_sources,
     rank_for,
     session_key,
 )
+from vllm_torchtpu.env_validation import find_unread_env_vars
 
 
 def test_key_is_the_first_user_message_and_stays_across_turns():
@@ -58,6 +61,17 @@ def test_dp_size_from_the_engine_client():
     serving = SimpleNamespace(engine_client=SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=pc)))
     assert _dp_size(serving) == 4
     assert _dp_size(SimpleNamespace()) == 1
+
+
+def test_the_knob_is_a_registered_setting(monkeypatch):
+    # The start check of the platform reports a set VLLM_* name that no
+    # registry reads.
+    assert find_unread_env_vars([_KNOB], envs.environment_variables, ()) == []
+    monkeypatch.setenv(_KNOB, " session ")
+    assert envs.VLLM_TPU_DP_SESSION_AFFINITY == "session"
+    assert enabled()
+    monkeypatch.setenv(_KNOB, "0")
+    assert not enabled()
 
 
 def test_the_knob_selects_the_key_sources(monkeypatch):

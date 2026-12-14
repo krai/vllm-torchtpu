@@ -46,6 +46,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -69,13 +70,13 @@ KeySource = tuple[str, tuple[str, ...]]
 
 
 def enabled() -> bool:
-    return os.environ.get(_KNOB, "0") not in ("", "0")
+    return envs.VLLM_TPU_DP_SESSION_AFFINITY not in ("", "0")
 
 
 def key_sources(value: str | None = None) -> tuple[KeySource, ...]:
     """The key sources of the knob's value, in the order of use."""
     if value is None:
-        value = os.environ.get(_KNOB, "0")
+        value = envs.VLLM_TPU_DP_SESSION_AFFINITY
     if value.strip() in ("", "0"):
         return ()
     if value.strip().lower() in _ON_VALUES:

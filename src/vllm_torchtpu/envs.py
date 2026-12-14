@@ -209,6 +209,7 @@ if TYPE_CHECKING:
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
+    VLLM_TPU_DP_SESSION_AFFINITY: str = "0"
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
@@ -1356,6 +1357,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SRPT_ATTN_WORK_CAP": env_nonnegative_int(
         "VLLM_TPU_SRPT_ATTN_WORK_CAP", 0
     ),
+    # DP session affinity of chat requests (dp_session_affinity.py): "0" off;
+    # "1" keys a request by its first user message; else a comma-separated
+    # list of key sources (parent, session, message, header:<name>).
+    "VLLM_TPU_DP_SESSION_AFFINITY": env_str("VLLM_TPU_DP_SESSION_AFFINITY", "0"),
     # SrptPrefillScheduler: a chunk shrunk by the attention work cap ends on a
     # multiple of this many tokens, rounded down (the attention kernel's query
     # tile).
