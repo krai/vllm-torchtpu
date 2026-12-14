@@ -74,6 +74,12 @@ def test_the_knob_is_a_registered_setting(monkeypatch):
     assert not enabled()
 
 
+def test_the_knob_stays_out_of_the_compile_cache_key():
+    # A serving-only setting: each value must reuse the same compiled model.
+    tpu_compiler = pytest.importorskip("vllm_torchtpu.compilation.tpu_compiler")
+    assert _KNOB in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
 def test_the_knob_selects_the_key_sources(monkeypatch):
     assert key_sources("1") == (("message", ()),)
     assert key_sources("0") == key_sources("") == ()
