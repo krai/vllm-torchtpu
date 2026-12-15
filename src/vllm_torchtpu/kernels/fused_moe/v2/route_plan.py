@@ -112,6 +112,9 @@ WORD_BITS = 32
 # slab row + 1 (two bytes), token number (two), row scale bits (four).
 PLACE_CHUNK = 512
 PLACE_PLANES = 8
+# vector_place: output blocks per compaction trip, and sources per fill dot.
+COMPACT_UNROLL = 2
+FILL_SOURCES = 8
 BYTE_MAX = 1 << 16  # two byte planes hold values below this
 # The kernel's SMEM scratch (the gathered pairs and the two slab tables) grows
 # with ep * t_local * topk; a shape over the chip's SMEM fails to compile, so
@@ -209,10 +212,14 @@ def route_vector_place_supported(*, ep, t_local, shard_stride):
 
     A slab row + 1 and a token number (source * t_local + local token) each
     ride two byte planes, and the fill pass indexes the per-block window
-    starts by block on sublanes of one [blocks, LANES] table.
+    starts by block on sublanes of one [blocks, LANES] table, FILL_SOURCES
+    sources (or all of them, if fewer) to a dot.
     """
     return bool(
-        shard_stride + 1 < BYTE_MAX and ep * t_local <= BYTE_MAX and ep <= LANES
+        shard_stride + 1 < BYTE_MAX
+        and ep * t_local <= BYTE_MAX
+        and ep <= LANES
+        and (ep <= FILL_SOURCES or ep % FILL_SOURCES == 0)
     )
 
 
@@ -224,6 +231,16 @@ def _bit_index(lsb):
     b = b + jnp.where((lsb & jnp.int32(-858993460)) != 0, 2, 0)  # 0xCCCCCCCC
     b = b + jnp.where((lsb & jnp.int32(-1431655766)) != 0, 1, 0)  # 0xAAAAAAAA
     return b
+
+
+def _tree_sum(parts):
+    """Sum a list pairwise, so its terms do not wait on one another."""
+    while len(parts) > 1:
+        parts = [
+            parts[i] + parts[i + 1] if i + 1 < len(parts) else parts[i]
+            for i in range(0, len(parts), 2)
+        ]
+    return parts[0]
 
 
 def _as_bf16(a):
@@ -781,25 +798,34 @@ def _build_route_plan(
                 planes = jnp.concatenate(planes, 0)  # [PLACE_PLANES, TKp]
 
                 def compact(j, carry):
-                    q0 = pl.multiple_of(j * LANES, LANES)
-                    acc = jnp.zeros((PLACE_PLANES, LANES), jnp.float32)
-                    for start in range(0, TKp, place_c):
-                        n = min(place_c, TKp - start)
-                        hit = q_s[:, start : start + n] == q0 + sub((LANES, n))
-                        acc = acc + place_dot(
-                            planes[:, start : start + n],
-                            _as_bf16(hit.astype(jnp.int32)),
+                    # COMPACT_UNROLL output blocks a trip, each a sum of
+                    # independent chunk dots (a tree, not a chain), so the
+                    # dots of a trip can overlap.
+                    for u in range(COMPACT_UNROLL):
+                        q0 = pl.multiple_of((j * COMPACT_UNROLL + u) * LANES, LANES)
+                        parts = []
+                        for start in range(0, TKp, place_c):
+                            n = min(place_c, TKp - start)
+                            hit = q_s[:, start : start + n] == q0 + sub((LANES, n))
+                            parts.append(
+                                place_dot(
+                                    planes[:, start : start + n],
+                                    _as_bf16(hit.astype(jnp.int32)),
+                                )
+                            )
+                        place_v[s, :, pl.ds(q0, LANES)] = _tree_sum(parts).astype(
+                            jnp.int32
                         )
-                    place_v[s, :, pl.ds(q0, LANES)] = acc.astype(jnp.int32)
                     return carry
 
                 n_s = stage_sm[st_ns, s]
                 if "compact" in _skip:
                     place_v[s, :, pl.ds(0, LANES)] = planes[:, :LANES]
                 else:
-                    lax.fori_loop(
-                        0, jnp.right_shift(n_s + (LANES - 1), 7), compact, carry
-                    )
+                    # A trip's last blocks may run past n_s: they compact
+                    # nothing (no q matches) into lanes below qcap.
+                    per_trip = COMPACT_UNROLL * LANES
+                    lax.fori_loop(0, (n_s + (per_trip - 1)) // per_trip, compact, carry)
                 return carry
 
             carry0 = jnp.int32(0)
@@ -811,20 +837,40 @@ def _build_route_plan(
             # so each store is one aligned sublane group.
             n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
 
+            n_src = min(ep, FILL_SOURCES)
+
             def fill_block(b):
+                """Block b's [planes, 128] from every source's 256-entry window.
+
+                n_src sources' windows go side by side into one dot, so a
+                block is one wide MXU product instead of a chain of small
+                ones; past FILL_SOURCES sources the groups are summed.
+                """
                 r1 = jnp.left_shift(b, 7) + 1 + sub((LANES, 2 * LANES))
 
-                def from_source(s, acc):
-                    base = pl.multiple_of(
-                        jnp.left_shift(jnp.right_shift(qa_sm[b, s], 7), 7), LANES
-                    )
-                    w = place_v[s, :, pl.ds(base, 2 * LANES)]  # [planes, 256]
-                    hit = (w[0:1] + jnp.left_shift(w[1:2], 8)) == r1
-                    return acc + place_dot(w, _as_bf16(hit.astype(jnp.int32)))
+                def sources(s0):
+                    ws, hits = [], []
+                    for k in range(n_src):
+                        s = s0 + k
+                        base = pl.multiple_of(
+                            jnp.left_shift(jnp.right_shift(qa_sm[b, s], 7), 7), LANES
+                        )
+                        w = place_v[s, :, pl.ds(base, 2 * LANES)]  # [planes, 256]
+                        ws.append(w)
+                        hits.append((w[0:1] + jnp.left_shift(w[1:2], 8)) == r1)
+                    hit = jnp.concatenate(hits, 1).astype(jnp.int32)
+                    return place_dot(jnp.concatenate(ws, 1), _as_bf16(hit))
 
-                return lax.fori_loop(
-                    0, ep, from_source, jnp.zeros((PLACE_PLANES, LANES), jnp.float32)
-                ).astype(jnp.int32)
+                if ep == n_src:
+                    acc = sources(0)
+                else:
+                    acc = lax.fori_loop(
+                        0,
+                        ep // n_src,
+                        lambda i, a: a + sources(i * n_src),
+                        jnp.zeros((PLACE_PLANES, LANES), jnp.float32),
+                    )
+                return acc.astype(jnp.int32)
 
             def fill_group(i, carry):
                 accs = [fill_block(i * 8 + k) for k in range(8)]
