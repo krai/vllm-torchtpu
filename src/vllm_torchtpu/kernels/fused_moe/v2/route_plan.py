@@ -273,12 +273,19 @@ def _build_route_plan(
     quantized,
     rows=None,
     vector_place=False,
+    _skip=frozenset(),
 ):
     """`rows` is (trailing shape, dtype) of the token rows to gather, or None.
 
     `vector_place` places the slab tables with vector passes instead of the
     scalar walk (see the module docstring).
+
+    `_skip` is for timing only: the named stages are left out, so the tables
+    come out wrong. Stages: "setup" (section 0's constant operands), "rank",
+    "scale" (the per-pair scale bytes), "compact", "fill" (the vector passes)
+    and "place" (all of sections 4-6, either path).
     """
+    _skip = frozenset(_skip)
     if vector_place and not route_vector_place_supported(
         ep=ep, t_local=t_local, shard_stride=shard_stride
     ):
@@ -449,13 +456,13 @@ def _build_route_plan(
             tg_v[...] = jnp.zeros(tg_v.shape, jnp.int32)
             sc_v[...] = jnp.zeros(sc_v.shape, jnp.int32)
             # Built a lane chunk at a time, to keep each value a few vregs wide.
-            for start in range(0, place_c, LANES):
+            for start in range(0, place_c if "setup" not in _skip else 0, LANES):
                 upper_v[:, start : start + LANES] = _as_bf16(
                     (sub((place_c, LANES)) < start + lane((place_c, LANES))).astype(
                         jnp.int32
                     )
                 )
-            if quantized:
+            if quantized and "setup" not in _skip:
                 # expand[t, p] = 1 where pair p is token t's.
                 for start in range(0, TKp, LANES):
                     p_c = start + lane((t_lp, LANES))
@@ -653,7 +660,12 @@ def _build_route_plan(
         pos_ref[...] = pos[:TK]
         mir_ref[...] = mirror[:TK]
 
-        if vector_place:
+        if "place" in _skip:
+            if pairs_copy is not None:
+                pairs_copy.wait()
+            for c in zeroing:
+                c.wait()
+        elif vector_place:
             # -- 4v. The slab tables by vector passes (module docstring). ------
             t2 = sb_col + my_rsa  # [G, 128]: slab row where run (g, s) starts
             live_total = jnp.sum(er_col, axis=0, keepdims=True)  # [1, 1]
@@ -714,14 +726,17 @@ def _build_route_plan(
                     g_c = g_s[:, start : start + n]
                     oh = (sub((G, n)) == g_c) & live_s[:, start : start + n]
                     oh_f = oh.astype(jnp.float32)
-                    before = (
-                        jnp.dot(
-                            _as_bf16(oh.astype(jnp.int32)),
-                            upper_v[:n, :n],
-                            preferred_element_type=jnp.float32,
+                    if "rank" in _skip:
+                        before = jnp.broadcast_to(run_before, (G, n))
+                    else:
+                        before = (
+                            jnp.dot(
+                                _as_bf16(oh.astype(jnp.int32)),
+                                upper_v[:n, :n],
+                                preferred_element_type=jnp.float32,
+                            )
+                            + run_before
                         )
-                        + run_before
-                    )
                     rank = jnp.sum(oh_f * before, axis=0, keepdims=True).astype(
                         jnp.int32
                     )
@@ -741,7 +756,7 @@ def _build_route_plan(
                     tok & 255,
                     jnp.right_shift(tok, 8),
                 ]
-                if quantized:
+                if quantized and "scale" not in _skip:
                     bits = src_row(s, scale_at, t_lp)  # [1, t_lp]
                     sbytes = jnp.concatenate(
                         [jnp.right_shift(bits, 8 * k) & 255 for k in range(4)]
@@ -779,7 +794,12 @@ def _build_route_plan(
                     return carry
 
                 n_s = stage_sm[st_ns, s]
-                lax.fori_loop(0, jnp.right_shift(n_s + (LANES - 1), 7), compact, carry)
+                if "compact" in _skip:
+                    place_v[s, :, pl.ds(0, LANES)] = planes[:, :LANES]
+                else:
+                    lax.fori_loop(
+                        0, jnp.right_shift(n_s + (LANES - 1), 7), compact, carry
+                    )
                 return carry
 
             carry0 = jnp.int32(0)
@@ -825,7 +845,8 @@ def _build_route_plan(
                     )
                 return carry
 
-            lax.fori_loop(0, jnp.right_shift(n_chunks + 7, 3), fill_group, carry0)
+            if "fill" not in _skip:
+                lax.fori_loop(0, jnp.right_shift(n_chunks + 7, 3), fill_group, carry0)
 
             # -- 6v. Into the SMEM tables, then out as the scalar walk does. ---
             to_sm = [
