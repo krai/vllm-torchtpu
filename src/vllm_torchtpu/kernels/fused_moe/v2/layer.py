@@ -84,6 +84,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.route_plan import (
     RoutePlan,
     build_route_plan,
     route_plan_supported,
+    route_vector_place_supported,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.router_ops import pallas_select
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
@@ -1006,13 +1007,23 @@ def fused_ep_moe_v2(
         )
     )
     route_rows = bool(route_kernel and route_kernel_gathers_rows)
+    vector_place_min = envs.MOE_FUSED_EP_V2_ROUTE_VECTOR_PLACE_MIN_PAIRS
+    route_vector_place = bool(
+        route_kernel
+        and vector_place_min > 0
+        and t_local * topk >= vector_place_min
+        and route_vector_place_supported(
+            ep=ep, t_local=t_local, shard_stride=ragged_stride
+        )
+    )
     if use_route_kernel:
         logger.info_once(
             "fused_ep_moe_v2: routing exchange and plan by the TensorCore "
-            "route-plan kernel: %s, token rows gathered by it: %s "
-            "(ep=%d experts=%d t_local=%d topk=%d)",
+            "route-plan kernel: %s, token rows gathered by it: %s, "
+            "vector placement: %s (ep=%d experts=%d t_local=%d topk=%d)",
             route_kernel,
             route_rows,
+            route_vector_place,
             ep,
             e_total,
             t_local,
@@ -1293,6 +1304,7 @@ def fused_ep_moe_v2(
                 layout=layout,
                 quantized=form.quantized_activations,
                 rows=(tuple(q_l.shape[1:]), q_l.dtype.name) if route_rows else None,
+                vector_place=route_vector_place,
             )
             if route_rows:
                 planned, q_g = cast(
@@ -1466,6 +1478,7 @@ def fused_ep_moe_v2(
         agq_min_local_tokens,
         route_kernel,
         route_rows,
+        route_vector_place,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

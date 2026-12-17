@@ -207,6 +207,7 @@ def _kernel(
     cap,
     stride,
     layout,
+    vector_place=False,
 ):
     rows = None if rows_l is None else (tuple(rows_l.shape[1:]), rows_l.dtype.name)
     fn = route_plan.build_route_plan(
@@ -220,6 +221,7 @@ def _kernel(
         layout=layout,
         quantized=True,
         rows=rows,
+        vector_place=vector_place,
     )
     if rows_l is None:
         return _flat(fn(packed_l[0], rank_l))
@@ -247,7 +249,9 @@ NAMES = (
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
 
-def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows=""):
+def _run_in_cpu_child(
+    ep, g_local, t_local, topk, routing, seed, rows="", vector_place=False
+):
     """Run one case in a child process with `ep` interpreted CPU devices.
 
     The host device count is fixed when JAX starts its CPU backend, and on a
@@ -263,7 +267,7 @@ def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows=""):
         JAX_PLATFORMS="cpu",
         XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={ep}"]),
     )
-    args = [ep, g_local, t_local, topk, routing, seed, rows]
+    args = [ep, g_local, t_local, topk, routing, seed, rows, int(vector_place)]
     proc = subprocess.run(
         [sys.executable, __file__, *map(str, args)],
         env=env,
@@ -281,12 +285,15 @@ def _token_rows(ep, t_local, dtype, seed):
     return jnp.asarray(rows).astype(jnp.dtype(dtype))
 
 
-def _run(ep, g_local, t_local, topk, routing, seed, rows=""):
-    """`rows`: the token rows' dtype name to gather too, or "" for none."""
+def _run(ep, g_local, t_local, topk, routing, seed, rows="", vector_place=False):
+    """`rows`: the token rows' dtype name to gather too, or "" for none.
+
+    `vector_place` builds the kernel with the vector slab placement.
+    """
     tpu = jax.devices()[0].platform == "tpu"
     devices = jax.devices() if tpu else jax.devices("cpu")
     if len(devices) < ep:
-        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows)
+        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, rows, vector_place)
         return
     mesh = Mesh(np.array(devices[:ep]), ("ep",))
     e_total = ep * g_local
@@ -314,6 +321,10 @@ def _run(ep, g_local, t_local, topk, routing, seed, rows=""):
         shard_stride=stride,
         info=None if tpu else V7X_INFO,
     )
+    if vector_place:
+        assert route_plan.route_vector_place_supported(
+            ep=ep, t_local=t_local, shard_stride=stride
+        )
     rank = jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1)
 
     operands = (packed, rank)
@@ -333,10 +344,10 @@ def _run(ep, g_local, t_local, topk, routing, seed, rows=""):
 
     want = sm(_reference, ax="ep")(*operands)
     if tpu:
-        got = sm(_kernel)(*operands)
+        got = sm(_kernel, vector_place=vector_place)(*operands)
     else:
         with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-            got = sm(_kernel)(*operands)
+            got = sm(_kernel, vector_place=vector_place)(*operands)
     names = NAMES + (("token_rows",) if rows else ())
     assert len(want) == len(got) == len(names)
     for name, w, g in zip(names, want, got):
@@ -437,6 +448,17 @@ def test_route_plan_matches_the_xla_tables(ep, g_local, t_local, topk, routing):
 
 @pytest.mark.multichip
 @pytest.mark.timeout(CASE_TIMEOUT_S)
+@pytest.mark.parametrize("ep,g_local,t_local,topk", GEOMETRIES)
+@pytest.mark.parametrize("routing", ROUTINGS)
+def test_route_plan_vector_place_matches_the_xla_tables(
+    ep, g_local, t_local, topk, routing
+):
+    """The vector slab placement builds the scalar walk's tables exactly."""
+    _run(ep, g_local, t_local, topk, routing, seed=7, vector_place=True)
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(CASE_TIMEOUT_S)
 @pytest.mark.parametrize(
     "ep,g_local,t_local,topk",
     [
@@ -454,8 +476,8 @@ def test_route_plan_gathers_the_token_rows(ep, g_local, t_local, topk, dtype):
 
 if __name__ == "__main__":
     # The child process of _run_in_cpu_child:
-    # ep g_local t_local topk routing seed [rows dtype].
-    ep, g_local, t_local, topk, routing, seed, *rows = sys.argv[1:]
+    # ep g_local t_local topk routing seed [rows dtype [vector_place]].
+    ep, g_local, t_local, topk, routing, seed, *rest = sys.argv[1:]
     _run(
         int(ep),
         int(g_local),
@@ -463,7 +485,8 @@ if __name__ == "__main__":
         int(topk),
         routing,
         int(seed),
-        rows[0] if rows else "",
+        rest[0] if rest else "",
+        bool(int(rest[1])) if len(rest) > 1 else False,
     )
 
 
