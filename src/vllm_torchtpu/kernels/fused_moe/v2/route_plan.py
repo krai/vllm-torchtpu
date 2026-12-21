@@ -33,6 +33,26 @@ layer.xla_route_plan's default path, bit for bit.
    only the live rows. The aliased, zero-filled outputs keep zeros past them,
    as the scatter does.
 
+With `vector_place` step 4's scalar walk is replaced by three vector passes,
+for the wide shards where it dominates the kernel (one SMEM read-modify-write
+chain per pair: ~150-190 us per MoE layer at 4096 pairs, job 6748):
+
+  a. Rank: per source, a one-hot of this shard's experts over the pairs and a
+     strict-upper-triangular 0/1 matmul give each live pair its rank in its
+     (expert, source) run, so its local index (the source's live pairs in
+     expert order) and its slab row.
+  b. Compact: per source, a one-hot matmul over the pairs writes each live
+     pair's byte planes (slab row + 1, token number, row scale bits) at its
+     local index. A source's local order is its slab-row order.
+  c. Fill: per 128-row block of the slab, every source's entries in it are a
+     window of at most 128 consecutive local entries, whose start the count
+     tables give; a one-hot matmul over the window places them. Rows nobody
+     writes stay zero, as the scalar walk leaves them.
+
+Every MXU operand is a byte or a 0/1 and every product sum has at most one
+nonzero term, so f32 holds the result exactly and the tables match the
+scalar walk bit for bit.
+
 With `rows` the kernel also gathers the token rows the fused kernel reads
 (the layer's q_l, [t_local, lane blocks, 128]): each shard DMAs its rows into
 block `me` of every peer's [ep * t_local, ...] output right after the payload,
@@ -87,6 +107,15 @@ RANK_CHUNK = 512
 # f32 accumulates integers exactly below 2**24.
 F32_EXACT_MAX = 1 << 24
 WORD_BITS = 32
+# vector_place: pairs per rank-pass chunk (the triangular matrix is
+# [chunk, chunk] bf16), and the byte planes a compacted entry carries:
+# slab row + 1 (two bytes), token number (two), row scale bits (four).
+PLACE_CHUNK = 512
+PLACE_PLANES = 8
+# vector_place: output blocks per compaction trip, and sources per fill dot.
+COMPACT_UNROLL = 2
+FILL_SOURCES = 8
+BYTE_MAX = 1 << 16  # two byte planes hold values below this
 # The kernel's SMEM scratch (the gathered pairs and the two slab tables) grows
 # with ep * t_local * topk; a shape over the chip's SMEM fails to compile, so
 # route_plan_supported refuses it and the layer keeps XLA. host.smem_budget's
@@ -178,6 +207,22 @@ def route_plan_supported(
     )
 
 
+def route_vector_place_supported(*, ep, t_local, shard_stride):
+    """Whether vector_place's two-byte planes hold every value it carries.
+
+    A slab row + 1 and a token number (source * t_local + local token) each
+    ride two byte planes, and the fill pass indexes the per-block window
+    starts by block on sublanes of one [blocks, LANES] table, FILL_SOURCES
+    sources (or all of them, if fewer) to a dot.
+    """
+    return bool(
+        shard_stride + 1 < BYTE_MAX
+        and ep * t_local <= BYTE_MAX
+        and ep <= LANES
+        and (ep <= FILL_SOURCES or ep % FILL_SOURCES == 0)
+    )
+
+
 def _bit_index(lsb):
     """log2 of a one-hot int32 word (bit 31 included), branch-free."""
     b = jnp.where((lsb & jnp.int32(-65536)) != 0, 16, 0)  # 0xFFFF0000
@@ -186,6 +231,16 @@ def _bit_index(lsb):
     b = b + jnp.where((lsb & jnp.int32(-858993460)) != 0, 2, 0)  # 0xCCCCCCCC
     b = b + jnp.where((lsb & jnp.int32(-1431655766)) != 0, 1, 0)  # 0xAAAAAAAA
     return b
+
+
+def _tree_sum(parts):
+    """Sum a list pairwise, so its terms do not wait on one another."""
+    while len(parts) > 1:
+        parts = [
+            parts[i] + parts[i + 1] if i + 1 < len(parts) else parts[i]
+            for i in range(0, len(parts), 2)
+        ]
+    return parts[0]
 
 
 def _as_bf16(a):
@@ -234,8 +289,27 @@ def _build_route_plan(
     layout,
     quantized,
     rows=None,
+    vector_place=False,
+    _skip=frozenset(),
 ):
-    """`rows` is (trailing shape, dtype) of the token rows to gather, or None."""
+    """`rows` is (trailing shape, dtype) of the token rows to gather, or None.
+
+    `vector_place` places the slab tables with vector passes instead of the
+    scalar walk (see the module docstring).
+
+    `_skip` is for timing only: the named stages are left out, so the tables
+    come out wrong. Stages: "setup" (section 0's constant operands), "rank",
+    "scale" (the per-pair scale bytes), "compact", "fill" (the vector passes)
+    and "place" (all of sections 4-6, either path).
+    """
+    _skip = frozenset(_skip)
+    if vector_place and not route_vector_place_supported(
+        ep=ep, t_local=t_local, shard_stride=shard_stride
+    ):
+        raise ValueError(
+            f"vector_place does not cover ep={ep} t_local={t_local} "
+            f"shard_stride={shard_stride}"
+        )
     G = e_total // ep
     TK = t_local * topk
     TKp = align_up(TK, LANES)
@@ -256,6 +330,16 @@ def _build_route_plan(
     tg_rows = shard_stride // LANES
     tg_out_rows = (shard_stride + token_gather_window_rows(tile_m)) // LANES
     sc_rows = act_scale_slab_rows(shard_stride)
+    # vector_place: the per-token scale lanes of a source's payload row, the
+    # rank-pass chunk, the compacted entries' capacity per source (every pair
+    # plus a fill window's overrun), and the block table's sublanes.
+    t_lp = align_up(t_local, LANES)
+    place_c = min(TKp, PLACE_CHUNK)
+    qcap = TKp + 2 * LANES
+    # The slab tables are filled 8 blocks (one aligned sublane group) at a
+    # time, so their VMEM copies and the window-start table round up to 8.
+    blk_v = align_up(max(sc_rows, tg_rows), 8)
+    st_ns = st_misc + 1  # stage row: live pairs per source, source on lanes
     tile_shift = pow2_shift(tile_m, "tile_m")
     block_shift = pow2_shift(block, "block")
     mesh_id = pl.DeviceIdType.MESH
@@ -268,6 +352,25 @@ def _build_route_plan(
 
     def align_rows(x):
         return (x + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
+
+    def tok_of(p):
+        """p // topk for int32 p < F32_EXACT_MAX, on the vector unit.
+
+        (p + 0.5) / topk sits at least 0.5 / topk inside its integer
+        interval, far past f32 rounding, so the floor is exact.
+        """
+        return jnp.floor(
+            (p.astype(jnp.float32) + 0.5) * jnp.float32(1.0 / topk)
+        ).astype(jnp.int32)
+
+    def place_dot(planes, onehot_t):
+        """planes [k, n] i32 bytes . onehot_t [m, n] 0/1 over n -> [k, m] f32."""
+        return lax.dot_general(
+            _as_bf16(planes),
+            onehot_t,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
 
     def chunked_ranks(e_col, onehot, valid):
         """rank_all and rank_blk of the quadratic pass, a chunk of pairs at a time.
@@ -354,20 +457,47 @@ def _build_route_plan(
         ) = refs[:13]
         del refs[:13]
         rows_out = refs.pop(0) if rows is not None else None
-        gbuf, stage, zbuf, pairs_sm, stage_sm, tg_sm, sc_sm, cnt_sm, sems = refs
+        if vector_place:
+            gbuf, stage, place_v, tg_v, sc_v, qa_v, qa_sm = refs[:7]
+            stage_sm, tg_sm, sc_sm, upper_v, expand_v, sems = refs[7:]
+        else:
+            gbuf, stage, zbuf, pairs_sm, stage_sm, tg_sm, sc_sm, cnt_sm, sems = refs
         del tg_zero_hbm, sc_zero_hbm  # aliased by tg_hbm, sc_hbm
         me = rank_ref[0]
         first = me * G
 
-        # -- 0. Zero the SMEM slab windows, under the exchange. -------------
-        zbuf[...] = jnp.zeros(zbuf.shape, jnp.int32)
-        zeroing = [
-            pltpu.make_async_copy(zbuf.at[pl.ds(0, tg_rows)], tg_sm, sems.at[_SEM_ZERO])
-        ]
-        if quantized:
-            zeroing.append(pltpu.make_async_copy(zbuf, sc_sm, sems.at[_SEM_ZERO]))
-        for c in zeroing:
-            c.start()
+        zeroing = []
+        if vector_place:
+            # -- 0. The data-independent operands, under the exchange. --------
+            place_v[...] = jnp.zeros(place_v.shape, jnp.int32)
+            tg_v[...] = jnp.zeros(tg_v.shape, jnp.int32)
+            sc_v[...] = jnp.zeros(sc_v.shape, jnp.int32)
+            # Built a lane chunk at a time, to keep each value a few vregs wide.
+            for start in range(0, place_c if "setup" not in _skip else 0, LANES):
+                upper_v[:, start : start + LANES] = _as_bf16(
+                    (sub((place_c, LANES)) < start + lane((place_c, LANES))).astype(
+                        jnp.int32
+                    )
+                )
+            if quantized and "setup" not in _skip:
+                # expand[t, p] = 1 where pair p is token t's.
+                for start in range(0, TKp, LANES):
+                    p_c = start + lane((t_lp, LANES))
+                    expand_v[:, start : start + LANES] = _as_bf16(
+                        (tok_of(p_c) == sub((t_lp, LANES))).astype(jnp.int32)
+                    )
+        else:
+            # -- 0. Zero the SMEM slab windows, under the exchange. ---------
+            zbuf[...] = jnp.zeros(zbuf.shape, jnp.int32)
+            zeroing = [
+                pltpu.make_async_copy(
+                    zbuf.at[pl.ds(0, tg_rows)], tg_sm, sems.at[_SEM_ZERO]
+                )
+            ]
+            if quantized:
+                zeroing.append(pltpu.make_async_copy(zbuf, sc_sm, sems.at[_SEM_ZERO]))
+            for c in zeroing:
+                c.start()
 
         # -- 1. The exchange: row `me` of every shard's buffer. ---------------
         own_row = gbuf.at[pl.ds(me, 1), pl.ds(0, width_p)]
@@ -419,10 +549,12 @@ def _build_route_plan(
 
         # The pairs (and row scales) go to SMEM for the scalar placement while
         # the vector unit builds the tables.
-        pairs_copy = pltpu.make_async_copy(
-            gbuf.at[:, pl.ds(0, psw)], pairs_sm, sems.at[_SEM_PAIRS]
-        )
-        pairs_copy.start()
+        pairs_copy = None
+        if not vector_place:
+            pairs_copy = pltpu.make_async_copy(
+                gbuf.at[:, pl.ds(0, psw)], pairs_sm, sems.at[_SEM_PAIRS]
+            )
+            pairs_copy.start()
 
         # -- 2. Per-expert tables, transposed: expert on sublanes. ------------
         cnt = gbuf[:, pl.ds(count_at, Ep)]  # [ep, Ep]: rows_by_dest
@@ -545,90 +677,352 @@ def _build_route_plan(
         pos_ref[...] = pos[:TK]
         mir_ref[...] = mirror[:TK]
 
-        # -- 4. Which gathered pairs land here, as a bitmask per source. -----
-        pr = gbuf[:, pl.ds(0, TKp)]  # [ep, TKp]
-        live = (pr >= first) & (pr < first + G) & (lane((ep, TKp)) < TK)
-        live = live.astype(jnp.int32)
-        p_i, w_i = sub((TKp, LANES)), lane((TKp, LANES))
-        in_word = jnp.right_shift(p_i, 5) == w_i
-        bit = p_i & (WORD_BITS - 1)
-        pow16 = jnp.left_shift(1, bit & 15)
-        lo = _exact_dot(live, jnp.where(in_word & (bit < 16), pow16, 0))
-        hi = _exact_dot(live, jnp.where(in_word & (bit >= 16), pow16, 0))
-        words = lo | jnp.left_shift(hi, 16)  # [ep, 128]: n_words live
-        # Row of the run (g, s) starts at: slab base + run start.
-        t2 = sb_col + my_rsa  # [G, 128], s on lanes
-        live_total = jnp.sum(er_col, axis=0, keepdims=True)  # [1, 1]
-        stage[pl.ds(0, ep), :] = words
-        stage[pl.ds(st_t2, G), :] = t2
-        stage[pl.ds(st_misc, 8), :] = jnp.broadcast_to(
-            jnp.where(lane((1, LANES)) == 0, live_total, 0), (8, LANES)
-        )
-        stage_copy = pltpu.make_async_copy(stage, stage_sm, sems.at[_SEM_STAGE])
-        stage_copy.start()
-        stage_copy.wait()
-        pairs_copy.wait()
-        for c in zeroing:
-            c.wait()
+        if "place" in _skip:
+            if pairs_copy is not None:
+                pairs_copy.wait()
+            for c in zeroing:
+                c.wait()
+        elif vector_place:
+            # -- 4v. The slab tables by vector passes (module docstring). ------
+            t2 = sb_col + my_rsa  # [G, 128]: slab row where run (g, s) starts
+            live_total = jnp.sum(er_col, axis=0, keepdims=True)  # [1, 1]
+            # lst[g, s]: source s's live pairs to this shard's experts before
+            # g, i.e. where its expert-g pairs start in its local order.
+            lst = _exact_dot_counts(ltg, my_c, t_local)  # [G, 128]
+            # qa[b, s]: source s's entries in slab rows below block b's.
+            blk_lo = jnp.left_shift(sub((blk_v, LANES)), 7)
+            qa = jnp.zeros((blk_v, LANES), jnp.int32)
+            for g in range(G):
+                qa = qa + jnp.clip(blk_lo - t2[g : g + 1, :], 0, my_c[g : g + 1, :])
+            qa_v[...] = qa
+            stage[pl.ds(st_misc, 8), :] = jnp.concatenate(
+                [
+                    jnp.where(lane((1, LANES)) == 0, live_total, 0),
+                    my_true,
+                    jnp.zeros((6, LANES), jnp.int32),
+                ],
+                0,
+            )
+            stage_copy = pltpu.make_async_copy(stage, stage_sm, sems.at[_SEM_STAGE])
+            qa_copy = pltpu.make_async_copy(qa_v, qa_sm, sems.at[_SEM_PAIRS])
+            stage_copy.start()
+            qa_copy.start()
+            tok_row = tok_of(lane((1, TKp)))
 
-        # -- 5. Scalar placement of the live pairs. --------------------------
-        for g in range(G):
-            cnt_sm[g] = jnp.int32(0)
+            def src_row(s, col, n):
+                """Row s of gbuf's columns col..col + n, as [1, n].
 
-        def per_source(s, carry):
-            for w in range(n_words):
+                A dynamic single-sublane load is not lowered, so this loads the
+                aligned group of 8 rows holding it (all ep rows below 8) and
+                selects the row.
+                """
+                if ep % 8 == 0:
+                    g0 = pl.multiple_of(jnp.left_shift(jnp.right_shift(s, 3), 3), 8)
+                    grp, at, nr = gbuf[pl.ds(g0, 8), pl.ds(col, n)], s & 7, 8
+                else:
+                    grp, at, nr = gbuf[:, pl.ds(col, n)], s, ep
+                return jnp.sum(
+                    jnp.where(sub((nr, n)) == at, grp, 0), axis=0, keepdims=True
+                )
 
-                def place(m, *, w=w):
-                    lsb = m & (-m)
-                    p = w * WORD_BITS + _bit_index(lsb)
-                    g = pairs_sm[s, p] - first
-                    c = cnt_sm[g]
-                    c = jnp.where(jnp.right_shift(c, 16) == s, c & 0xFFFF, 0)
-                    row = stage_sm[st_t2 + g, s] + c
-                    cnt_sm[g] = jnp.left_shift(s, 16) | (c + 1)
-                    tl = tokp_ref[p]
-                    r_hi = jnp.right_shift(row, 7)
-                    r_lo = row & (LANES - 1)
-                    tg_sm[r_hi, r_lo] = s * t_local + tl
-                    if quantized:
-                        sc_sm[r_hi, r_lo] = pairs_sm[s, scale_at + tl]
-                    return m ^ lsb
+            # a + b: per source, rank its live pairs, then compact them.
+            def per_source_v(s, carry):
+                e_s = src_row(s, 0, TKp)  # [1, TKp]
+                g_s = e_s - first
+                live_s = (g_s >= 0) & (g_s < G) & (lane((1, TKp)) < TK)
+                t2_col = jnp.sum(
+                    jnp.where(lane((G, LANES)) == s, t2, 0), axis=1, keepdims=True
+                )
+                lst_col = jnp.sum(
+                    jnp.where(lane((G, LANES)) == s, lst, 0), axis=1, keepdims=True
+                )
+                run_before = jnp.zeros((G, 1), jnp.float32)
+                q_parts, row_parts = [], []
+                for start in range(0, TKp, place_c):
+                    n = min(place_c, TKp - start)
+                    g_c = g_s[:, start : start + n]
+                    oh = (sub((G, n)) == g_c) & live_s[:, start : start + n]
+                    oh_f = oh.astype(jnp.float32)
+                    if "rank" in _skip:
+                        before = jnp.broadcast_to(run_before, (G, n))
+                    else:
+                        before = (
+                            jnp.dot(
+                                _as_bf16(oh.astype(jnp.int32)),
+                                upper_v[:n, :n],
+                                preferred_element_type=jnp.float32,
+                            )
+                            + run_before
+                        )
+                    rank = jnp.sum(oh_f * before, axis=0, keepdims=True).astype(
+                        jnp.int32
+                    )
+                    q_parts.append(
+                        jnp.sum(jnp.where(oh, lst_col, 0), axis=0, keepdims=True) + rank
+                    )
+                    row_parts.append(
+                        jnp.sum(jnp.where(oh, t2_col, 0), axis=0, keepdims=True) + rank
+                    )
+                    run_before = run_before + jnp.sum(oh_f, axis=1, keepdims=True)
+                q_s = jnp.where(live_s, jnp.concatenate(q_parts, 1), -1)
+                row1 = jnp.concatenate(row_parts, 1) + 1  # 0 marks no entry
+                tok = s * t_local + tok_row
+                planes = [
+                    row1 & 255,
+                    jnp.right_shift(row1, 8),
+                    tok & 255,
+                    jnp.right_shift(tok, 8),
+                ]
+                if quantized and "scale" not in _skip:
+                    bits = src_row(s, scale_at, t_lp)  # [1, t_lp]
+                    sbytes = jnp.concatenate(
+                        [jnp.right_shift(bits, 8 * k) & 255 for k in range(4)]
+                        + [jnp.zeros((4, t_lp), jnp.int32)],
+                        0,
+                    )
+                    # [8, TKp]: the scale bytes of each pair's token
+                    per_pair = jnp.concatenate(
+                        [
+                            jnp.dot(
+                                _as_bf16(sbytes),
+                                expand_v[:, start : start + min(place_c, TKp - start)],
+                                preferred_element_type=jnp.float32,
+                            )
+                            for start in range(0, TKp, place_c)
+                        ],
+                        1,
+                    ).astype(jnp.int32)
+                    planes += [per_pair[k : k + 1] for k in range(4)]
+                else:
+                    planes.append(jnp.zeros((4, TKp), jnp.int32))
+                planes = jnp.concatenate(planes, 0)  # [PLACE_PLANES, TKp]
 
-                lax.while_loop(lambda m: m != 0, place, stage_sm[s, w])
-            return carry
+                def compact(j, carry):
+                    # COMPACT_UNROLL output blocks a trip, each a sum of
+                    # independent chunk dots (a tree, not a chain), so the
+                    # dots of a trip can overlap.
+                    for u in range(COMPACT_UNROLL):
+                        q0 = pl.multiple_of((j * COMPACT_UNROLL + u) * LANES, LANES)
+                        parts = []
+                        for start in range(0, TKp, place_c):
+                            n = min(place_c, TKp - start)
+                            hit = q_s[:, start : start + n] == q0 + sub((LANES, n))
+                            parts.append(
+                                place_dot(
+                                    planes[:, start : start + n],
+                                    _as_bf16(hit.astype(jnp.int32)),
+                                )
+                            )
+                        place_v[s, :, pl.ds(q0, LANES)] = _tree_sum(parts).astype(
+                            jnp.int32
+                        )
+                    return carry
 
-        lax.fori_loop(0, ep, per_source, jnp.int32(0))
+                n_s = stage_sm[st_ns, s]
+                if "compact" in _skip:
+                    place_v[s, :, pl.ds(0, LANES)] = planes[:, :LANES]
+                else:
+                    # A trip's last blocks may run past n_s: they compact
+                    # nothing (no q matches) into lanes below qcap.
+                    per_trip = COMPACT_UNROLL * LANES
+                    lax.fori_loop(0, (n_s + (per_trip - 1)) // per_trip, compact, carry)
+                return carry
 
-        # -- 6. The live row range out; the rest stays the aliased zero. ------
-        n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
+            carry0 = jnp.int32(0)
+            stage_copy.wait()
+            lax.fori_loop(0, ep, per_source_v, carry0)
+            qa_copy.wait()
 
-        def chunk_copies(j):
-            chunk = pl.ds(j, 1)
-            cps = [
+            # c: fill the slab from every source's window, 8 blocks at a time
+            # so each store is one aligned sublane group.
+            n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
+
+            n_src = min(ep, FILL_SOURCES)
+
+            def fill_block(b):
+                """Block b's [planes, 128] from every source's 256-entry window.
+
+                n_src sources' windows go side by side into one dot, so a
+                block is one wide MXU product instead of a chain of small
+                ones; past FILL_SOURCES sources the groups are summed.
+                """
+                r1 = jnp.left_shift(b, 7) + 1 + sub((LANES, 2 * LANES))
+
+                def sources(s0):
+                    ws, hits = [], []
+                    for k in range(n_src):
+                        s = s0 + k
+                        base = pl.multiple_of(
+                            jnp.left_shift(jnp.right_shift(qa_sm[b, s], 7), 7), LANES
+                        )
+                        w = place_v[s, :, pl.ds(base, 2 * LANES)]  # [planes, 256]
+                        ws.append(w)
+                        hits.append((w[0:1] + jnp.left_shift(w[1:2], 8)) == r1)
+                    hit = jnp.concatenate(hits, 1).astype(jnp.int32)
+                    return place_dot(jnp.concatenate(ws, 1), _as_bf16(hit))
+
+                if ep == n_src:
+                    acc = sources(0)
+                else:
+                    acc = lax.fori_loop(
+                        0,
+                        ep // n_src,
+                        lambda i, a: a + sources(i * n_src),
+                        jnp.zeros((PLACE_PLANES, LANES), jnp.float32),
+                    )
+                return acc.astype(jnp.int32)
+
+            def fill_group(i, carry):
+                accs = [fill_block(i * 8 + k) for k in range(8)]
+                g0 = pl.multiple_of(i * 8, 8)
+                tg_v[pl.ds(g0, 8), :] = jnp.concatenate(
+                    [a[2:3] | jnp.left_shift(a[3:4], 8) for a in accs], 0
+                )
+                if quantized:
+                    sc_v[pl.ds(g0, 8), :] = jnp.concatenate(
+                        [
+                            a[4:5]
+                            | jnp.left_shift(a[5:6], 8)
+                            | jnp.left_shift(a[6:7], 16)
+                            | jnp.left_shift(a[7:8], 24)
+                            for a in accs
+                        ],
+                        0,
+                    )
+                return carry
+
+            if "fill" not in _skip:
+                lax.fori_loop(0, jnp.right_shift(n_chunks + 7, 3), fill_group, carry0)
+
+            # -- 6v. Into the SMEM tables, then out as the scalar walk does. ---
+            to_sm = [
                 pltpu.make_async_copy(
-                    tg_sm.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
+                    tg_v.at[pl.ds(0, tg_rows)], tg_sm, sems.at[_SEM_ZERO]
                 )
             ]
             if quantized:
-                cps.append(
+                to_sm.append(
                     pltpu.make_async_copy(
-                        sc_sm.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
+                        sc_v.at[pl.ds(0, sc_rows)], sc_sm, sems.at[_SEM_ZERO]
                     )
                 )
-            return cps
-
-        def start(j, carry):
-            for c in chunk_copies(j):
+            for c in to_sm:
                 c.start()
-            return carry
-
-        def wait(j, carry):
-            for c in chunk_copies(j):
+            for c in to_sm:
                 c.wait()
-            return carry
 
-        lax.fori_loop(0, n_chunks, start, jnp.int32(0))
-        lax.fori_loop(0, n_chunks, wait, jnp.int32(0))
+            def chunk_copies_v(j):
+                chunk = pl.ds(j, 1)
+                cps = [
+                    pltpu.make_async_copy(
+                        tg_sm.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
+                    )
+                ]
+                if quantized:
+                    cps.append(
+                        pltpu.make_async_copy(
+                            sc_sm.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
+                        )
+                    )
+                return cps
+
+            def start_v(j, carry):
+                for c in chunk_copies_v(j):
+                    c.start()
+                return carry
+
+            def wait_v(j, carry):
+                for c in chunk_copies_v(j):
+                    c.wait()
+                return carry
+
+            lax.fori_loop(0, n_chunks, start_v, carry0)
+            lax.fori_loop(0, n_chunks, wait_v, carry0)
+        else:
+            # -- 4. Which gathered pairs land here, as a bitmask per source. -----
+            pr = gbuf[:, pl.ds(0, TKp)]  # [ep, TKp]
+            live = (pr >= first) & (pr < first + G) & (lane((ep, TKp)) < TK)
+            live = live.astype(jnp.int32)
+            p_i, w_i = sub((TKp, LANES)), lane((TKp, LANES))
+            in_word = jnp.right_shift(p_i, 5) == w_i
+            bit = p_i & (WORD_BITS - 1)
+            pow16 = jnp.left_shift(1, bit & 15)
+            lo = _exact_dot(live, jnp.where(in_word & (bit < 16), pow16, 0))
+            hi = _exact_dot(live, jnp.where(in_word & (bit >= 16), pow16, 0))
+            words = lo | jnp.left_shift(hi, 16)  # [ep, 128]: n_words live
+            # Row of the run (g, s) starts at: slab base + run start.
+            t2 = sb_col + my_rsa  # [G, 128], s on lanes
+            live_total = jnp.sum(er_col, axis=0, keepdims=True)  # [1, 1]
+            stage[pl.ds(0, ep), :] = words
+            stage[pl.ds(st_t2, G), :] = t2
+            stage[pl.ds(st_misc, 8), :] = jnp.broadcast_to(
+                jnp.where(lane((1, LANES)) == 0, live_total, 0), (8, LANES)
+            )
+            stage_copy = pltpu.make_async_copy(stage, stage_sm, sems.at[_SEM_STAGE])
+            stage_copy.start()
+            stage_copy.wait()
+            pairs_copy.wait()
+            for c in zeroing:
+                c.wait()
+
+            # -- 5. Scalar placement of the live pairs. --------------------------
+            for g in range(G):
+                cnt_sm[g] = jnp.int32(0)
+
+            def per_source(s, carry):
+                for w in range(n_words):
+
+                    def place(m, *, w=w):
+                        lsb = m & (-m)
+                        p = w * WORD_BITS + _bit_index(lsb)
+                        g = pairs_sm[s, p] - first
+                        c = cnt_sm[g]
+                        c = jnp.where(jnp.right_shift(c, 16) == s, c & 0xFFFF, 0)
+                        row = stage_sm[st_t2 + g, s] + c
+                        cnt_sm[g] = jnp.left_shift(s, 16) | (c + 1)
+                        tl = tokp_ref[p]
+                        r_hi = jnp.right_shift(row, 7)
+                        r_lo = row & (LANES - 1)
+                        tg_sm[r_hi, r_lo] = s * t_local + tl
+                        if quantized:
+                            sc_sm[r_hi, r_lo] = pairs_sm[s, scale_at + tl]
+                        return m ^ lsb
+
+                    lax.while_loop(lambda m: m != 0, place, stage_sm[s, w])
+                return carry
+
+            lax.fori_loop(0, ep, per_source, jnp.int32(0))
+
+            # -- 6. The live row range out; the rest stays the aliased zero. ------
+            n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
+
+            def chunk_copies(j):
+                chunk = pl.ds(j, 1)
+                cps = [
+                    pltpu.make_async_copy(
+                        tg_sm.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
+                    )
+                ]
+                if quantized:
+                    cps.append(
+                        pltpu.make_async_copy(
+                            sc_sm.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
+                        )
+                    )
+                return cps
+
+            def start(j, carry):
+                for c in chunk_copies(j):
+                    c.start()
+                return carry
+
+            def wait(j, carry):
+                for c in chunk_copies(j):
+                    c.wait()
+                return carry
+
+            lax.fori_loop(0, n_chunks, start, jnp.int32(0))
+            lax.fori_loop(0, n_chunks, wait, jnp.int32(0))
 
         # -- 7. The token rows: every peer's block in, ours out. -------------
         # Every incoming copy is one block, the size of ours, so ep - 1 waits
@@ -665,23 +1059,42 @@ def _build_route_plan(
             *out_shape,
             jax.ShapeDtypeStruct((ep * t_local, *row_shape), jnp.dtype(row_dtype)),
         )
+    if vector_place:
+        scratch_shapes = (
+            pltpu.VMEM((ep, width_g), i32),
+            pltpu.VMEM((st_rows, LANES), i32),
+            pltpu.VMEM((ep, PLACE_PLANES, qcap), i32),  # compacted entries
+            pltpu.VMEM((blk_v, LANES), i32),  # token-gather table
+            pltpu.VMEM((blk_v, LANES), i32),  # scale slab
+            pltpu.VMEM((blk_v, LANES), i32),  # window starts
+            pltpu.SMEM((blk_v, LANES), i32),
+            pltpu.SMEM((st_rows, LANES), i32),
+            pltpu.SMEM((tg_rows, LANES), i32),
+            pltpu.SMEM((sc_rows, LANES), i32),
+            pltpu.VMEM((place_c, place_c), jnp.bfloat16),  # strict upper
+            # pair -> token one-hot; a placeholder when there are no scales
+            pltpu.VMEM((t_lp, TKp) if quantized else (16, LANES), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((_N_SEMS,)),
+        )
+    else:
+        scratch_shapes = (
+            pltpu.VMEM((ep, width_g), i32),
+            pltpu.VMEM((st_rows, LANES), i32),
+            pltpu.VMEM((max(sc_rows, tg_rows), LANES), i32),
+            pltpu.SMEM((ep, psw), i32),
+            pltpu.SMEM((st_rows, LANES), i32),
+            pltpu.SMEM((tg_rows, LANES), i32),
+            pltpu.SMEM((sc_rows, LANES), i32),
+            pltpu.SMEM((g8,), i32),
+            pltpu.SemaphoreType.DMA((_N_SEMS,)),
+        )
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=in_specs,
             out_specs=out_specs,
-            scratch_shapes=(
-                pltpu.VMEM((ep, width_g), i32),
-                pltpu.VMEM((st_rows, LANES), i32),
-                pltpu.VMEM((max(sc_rows, tg_rows), LANES), i32),
-                pltpu.SMEM((ep, psw), i32),
-                pltpu.SMEM((st_rows, LANES), i32),
-                pltpu.SMEM((tg_rows, LANES), i32),
-                pltpu.SMEM((sc_rows, LANES), i32),
-                pltpu.SMEM((g8,), i32),
-                pltpu.SemaphoreType.DMA((_N_SEMS,)),
-            ),
+            scratch_shapes=scratch_shapes,
             grid=(),
         ),
         out_shape=out_shape,
@@ -695,7 +1108,8 @@ def _build_route_plan(
             collective_id=ROUTE_PLAN_COLLECTIVE_ID,
         ),
         name=f"fused_ep_moe_v2_route_plan_ep{ep}_g{G}_t{t_local}"
-        + ("_rows" if rows is not None else ""),
+        + ("_rows" if rows is not None else "")
+        + ("_vplace" if vector_place else ""),
     )
     tokp = np.zeros((TKp,), np.int32)
     tokp[:TK] = np.arange(TK) // topk

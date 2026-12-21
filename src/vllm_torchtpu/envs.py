@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_LIST: str = ""
     MOE_FUSED_EP_V2_COMBINE_LANDED: bool = False
     MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL: int = 256
+    MOE_FUSED_EP_V2_ROUTE_VECTOR_PLACE_MIN_PAIRS: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
@@ -945,6 +946,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank pass above 2048 pairs.
     "MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL": env_nonnegative_int(
         "MOE_FUSED_EP_V2_ROUTE_KERNEL_MAX_T_LOCAL", 256
+    ),
+    # With the route-plan kernel, place the slab tables with vector passes
+    # instead of the scalar per-pair walk on shards of at least this many
+    # (token, expert) pairs (t_local * topk); 0 keeps the scalar walk. The
+    # walk is serial over the pairs (~150-190 us per MoE layer at 4096).
+    "MOE_FUSED_EP_V2_ROUTE_VECTOR_PLACE_MIN_PAIRS": env_nonnegative_int(
+        "MOE_FUSED_EP_V2_ROUTE_VECTOR_PLACE_MIN_PAIRS", 0
     ),
     # With the route-plan kernel, have it also gather the token rows over its
     # own exchange instead of a separate XLA all-gather per MoE layer.
